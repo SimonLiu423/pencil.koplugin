@@ -1623,7 +1623,7 @@ function Pencil:undoLastStroke()
             self:flushDirtyGroups()
             self:refreshDogear()
             self:saveStrokes()
-            if self:isOverlayActive() then
+            if self:isOverlayActive() or stroke.page ~= self:getCurrentPage() then
                 UIManager:setDirty(self.view, "ui")
             else
                 self:repaintErased({ stroke })
@@ -3948,23 +3948,25 @@ end
 function Pencil:repaintErased(deleted)
     self.view:paintTo(Screen.bb, 0, 0)  -- also paints our strokes
     local x, y, w, h = self:erasedStrokesRefreshRect(deleted)
-    if x and Device:isKobo() and Device:isMTK() and Screen.waveform_night then
+    if not x then
+        x, y, w, h = 0, 0, Screen:getWidth(), Screen:getHeight()
+    end
+    if Device:isKobo() and Device:isMTK() and Screen.waveform_night then
         -- A ui or fast refresh leaves a ghost, and later partial ones skip it because
         -- the panel already counts it as paper. The night waveform doesn't, in light
         -- mode too. Called directly, it drives only the pixels that change, and
         -- doesn't hold up the pen for 0.3 s like refreshPartial.
         x, y, w, h = Screen:calculateRealCoordinates(x, y, w, h)
         Screen:mech_refresh(false, Screen.waveform_night, x, y, w, h)
-    elseif x then
-        Screen:refreshUI(x, y, w, h)
+        self:scheduleErasedSettle(deleted)
     else
-        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
+        Screen:refreshUI(x, y, w, h)
     end
-    self:scheduleErasedSettle(deleted)
 end
 
--- Once the refresh above is done, a fast one has to follow. Without it, the ghost
--- comes back with the next ui refresh in night mode, and new ink there lags.
+-- Once the refresh above is done, a fast one has to follow, even if the pen is
+-- writing again. Without it, the ghost comes back with the next ui refresh in
+-- night mode, and new ink there lags.
 function Pencil:scheduleErasedSettle(deleted)
     self.unsettled_strokes = self.unsettled_strokes or {}
     for _, stroke in ipairs(deleted) do
@@ -3973,11 +3975,17 @@ function Pencil:scheduleErasedSettle(deleted)
     self.settle_erased = self.settle_erased or function()
         local x, y, w, h = self:erasedStrokesRefreshRect(self.unsettled_strokes)
         self.unsettled_strokes = nil
-        if x then Screen:refreshFast(x, y, w, h) end
-        UIManager:setDirty(self.view, "ui")  -- the fast refresh dulls colors
+        if not x then return end
+        Screen:refreshFast(x, y, w, h)
+        UIManager:setDirty(self.view, "ui", Geom:new{ x = x, y = y, w = w, h = h })  -- the fast refresh dulls colors
     end
     UIManager:unschedule(self.settle_erased)
     UIManager:scheduleIn(ERASE_SETTLE_DELAY_S, self.settle_erased)
+end
+
+function Pencil:cancelErasedSettle()
+    if self.settle_erased then UIManager:unschedule(self.settle_erased) end
+    self.unsettled_strokes = nil
 end
 
 -- Screen-space refresh rect (x, y, w, h) covering a set of just-deleted
@@ -4615,7 +4623,7 @@ function Pencil:onCloseDocument()
 
     -- Cancel any pending refresh
     self:cancelPendingRefresh()
-    if self.settle_erased then UIManager:unschedule(self.settle_erased) end
+    self:cancelErasedSettle()
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
@@ -4704,6 +4712,7 @@ function Pencil:onPageUpdate(pageno)
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
+    self:cancelErasedSettle()
     -- Clear any in-progress stroke when page changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
