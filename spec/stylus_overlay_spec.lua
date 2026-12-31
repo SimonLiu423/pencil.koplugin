@@ -119,7 +119,7 @@ describe("stylus callback and overlays", function()
 
         assert.is_true(down(pencil, 160, 100))
         assert.is_true(down(pencil, 220, 100))
-        assert.equals(0, pencil.points)
+        assert.equals(1, pencil.points)  -- only where the pen landed
 
         assert.is_true(lift(pencil, 220, 100))
         assert.equals(1, pencil.ended)
