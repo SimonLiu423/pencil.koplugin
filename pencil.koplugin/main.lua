@@ -759,7 +759,7 @@ function Pencil:endRawStroke()
         self.current_stroke._hl_cover = nil  -- only needed while drawing
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+        table.insert(self.undo_stack, { type = "add", stroke = self.strokes[#self.strokes] })
         self:assignStrokeToGroup(#self.strokes)
         self:scheduleDeferredWork()
         if self.input_debug_mode then
@@ -1631,8 +1631,15 @@ function Pencil:undoLastStroke()
     local last_action = table.remove(self.undo_stack)
     if last_action.type == "add" then
         -- Remove the stroke that was added
-        local stroke_idx = last_action.stroke_idx
-        if stroke_idx and self.strokes[stroke_idx] then
+        -- Not by index: erasing and undoing that moves strokes around.
+        local stroke_idx
+        for i = #self.strokes, 1, -1 do
+            if self.strokes[i] == last_action.stroke then
+                stroke_idx = i
+                break
+            end
+        end
+        if stroke_idx then
             table.remove(self.strokes, stroke_idx)
             self:rebuildPageIndex()
             self:rebuildAnnotationGroups()
@@ -2730,7 +2737,7 @@ function Pencil:onDrawTap(ges)
     self:saveStrokes()
 
     -- Add to undo stack
-    table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+    table.insert(self.undo_stack, { type = "add", stroke = self.strokes[#self.strokes] })
 
     -- Draw directly to screen buffer
     self:renderStroke(Screen.bb, stroke)
@@ -2890,7 +2897,7 @@ function Pencil:onDrawPanRelease(ges)
         self:saveStrokes()
 
         -- Add to undo stack
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+        table.insert(self.undo_stack, { type = "add", stroke = self.strokes[#self.strokes] })
         self:assignStrokeToGroup(#self.strokes)
 
         logger.dbg("Pencil: stroke completed with", #self.current_stroke.points, "points")
@@ -4692,7 +4699,7 @@ function Pencil:onPageUpdate(pageno)
         self:cancelPendingSave()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+        table.insert(self.undo_stack, { type = "add", stroke = self.strokes[#self.strokes] })
         self:flushDirtyGroups()
         self:saveStrokes()
     else
@@ -4715,7 +4722,7 @@ function Pencil:onUpdatePos()
         self:cancelPendingSave()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+        table.insert(self.undo_stack, { type = "add", stroke = self.strokes[#self.strokes] })
         self:flushDirtyGroups()
         self:saveStrokes()
     else
