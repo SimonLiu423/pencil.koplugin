@@ -768,7 +768,7 @@ end
 function Pencil:openTappedHighlight()
     local contact = self.contact
     self.contact = nil
-    if not self.experimental_tap_highlight or not contact or contact.moved or self.current_tool ~= TOOL_PEN or self.side_button_down then return false end
+    if not self.tap_highlight or not contact or contact.moved or self.current_tool ~= TOOL_PEN or self.side_button_down then return false end
     if not self:findHighlightAtScreenPos(contact.x, contact.y) then return false end
     if time.to_ms(time.now() - contact.time) > TAP_MAX_MS then return false end
     if self.last_ink_time and time.to_ms(contact.time - self.last_ink_time) < TAP_AFTER_INK_MS then return false end
@@ -1099,7 +1099,7 @@ function Pencil:loadSettings()
     self.experimental_pen_width = settings.experimental_pen_width or false
     self.experimental_color_picker = settings.experimental_color_picker or false
     self.experimental_text_highlight = settings.experimental_text_highlight or false
-    self.experimental_tap_highlight = settings.experimental_tap_highlight or false
+    self.tap_highlight = settings.tap_highlight ~= false
     -- Load pen color by name and look up the actual color value
     local color_name = settings.pen_color_name
     if color_name then
@@ -1133,7 +1133,7 @@ function Pencil:saveSettings()
         experimental_pen_width = self.experimental_pen_width,
         experimental_color_picker = self.experimental_color_picker,
         experimental_text_highlight = self.experimental_text_highlight,
-        experimental_tap_highlight = self.experimental_tap_highlight,
+        tap_highlight = self.tap_highlight,
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
@@ -1216,6 +1216,17 @@ function Pencil:addToMainMenu(menu_items)
                     self:saveSettings()
                 end,
                 separator = true,
+            },
+            {
+                text = _("Tap highlights with the pen"),
+                help_text = _("When enabled, tapping a text highlight with the pen opens its menu, like tapping it with a finger. Taps within 1.5 seconds of writing still draw a dot."),
+                checked_func = function()
+                    return self.tap_highlight
+                end,
+                callback = function()
+                    self.tap_highlight = not self.tap_highlight
+                    self:saveSettings()
+                end,
             },
             {
                 text = _("Tool"),
@@ -1367,17 +1378,6 @@ function Pencil:addToMainMenu(menu_items)
                                     timeout = 2,
                                 })
                             end
-                        end,
-                    },
-                    {
-                        text = _("Tap highlights with the pen"),
-                        help_text = _("When enabled, tapping a text highlight with the pen opens its menu, like tapping it with a finger. Taps within 1.5 seconds of writing still draw a dot."),
-                        checked_func = function()
-                            return self.experimental_tap_highlight
-                        end,
-                        callback = function()
-                            self.experimental_tap_highlight = not self.experimental_tap_highlight
-                            self:saveSettings()
                         end,
                     },
                     {

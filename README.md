@@ -26,6 +26,7 @@ Rotating the device is handled: annotations written in the other orientation sho
 - **Eraser end**: Flip your stylus over to erase strokes instantly. It also removes KOReader text highlights it touches
 - **Highlighter**: Hold the stylus side button and drag to draw a highlighter stroke (or a KOReader text highlight, with the experimental option below); tap the side button to toggle pencil/eraser
 - **Swap Eraser/Highlighter**: Swap the roles of the eraser end and the side button from the menu, if your stylus reports them the other way round
+- **Highlight menu**: Tap a KOReader text highlight with the pen to open its menu, as with a finger. A tap within 1.5 seconds of writing still draws a dot, so i-dots on highlighted text stay ink. Can be turned off in the Pencil menu
 - **Undo**: Undo your last stroke or eraser action
 - **Clear strokes**: Clear annotations for the current page or the entire document
 - **Annotation grouping**: Strokes are automatically grouped into logical annotations based on timing and proximity
@@ -102,12 +103,6 @@ When enabled, holding the stylus side button while dragging across words creates
 In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carry on onto the next page, or into the top-left corner to go back. When you lift the pen, the highlight is saved and you're back on the page you started on. This uses KOReader's "Auto-scroll when selection reaches a corner" setting, which is on by default.
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
-
-### Tap highlights with the pen
-
-When enabled, tapping a KOReader text highlight with the pen opens its menu, as a finger tap does. A tap within 1.5 seconds of writing still draws a dot, so i-dots and periods on highlighted text stay ink.
-
-**To enable:** Pencil menu > Experimental > Tap highlights with the pen
 
 ### Bookmark Sync
 
