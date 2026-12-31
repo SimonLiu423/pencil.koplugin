@@ -632,6 +632,7 @@ function Pencil:teardownStylusCallback()
 
     self.stylus_callback_registered = false
     self.pen_down = false
+    self.owns_contact = false
     logger.info("Pencil: stylus callback unregistered")
 end
 
@@ -1884,7 +1885,7 @@ function Pencil:scheduleDeferredWork()
     self:cancelPendingSave()
     local action
     action = function()
-        if self.pen_down or self.owns_contact then
+        if self.owns_contact then
             UIManager:scheduleIn(self.save_delay_ms / 1000, action)
             return
         end
@@ -3456,7 +3457,7 @@ function Pencil:scheduleGroupImageCapture(group, delay)
 
     local cb
     cb = function(force)
-        if not force and (self.pen_down or self.owns_contact) then
+        if not force and self.owns_contact then
             UIManager:scheduleIn(self.save_delay_ms / 1000, cb)
             return
         end
