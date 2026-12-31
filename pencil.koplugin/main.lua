@@ -1623,8 +1623,10 @@ function Pencil:undoLastStroke()
             self:flushDirtyGroups()
             self:refreshDogear()
             self:saveStrokes()
-            if self:isOverlayActive() or stroke.page ~= self:getCurrentPage() then
+            if stroke.page ~= self:getCurrentPage() then
                 UIManager:setDirty(self.view, "ui")
+            elseif self:isOverlayActive() then  -- undo from the menu
+                UIManager:setDirty(self.view, "full")
             else
                 self:repaintErased({ stroke })
             end
@@ -3946,6 +3948,9 @@ end
 
 -- Take just-deleted strokes off the screen without leaving a ghost.
 function Pencil:repaintErased(deleted)
+    -- The refresh due after writing would interrupt this one and leave a ghost.
+    self:cancelPendingRefresh()
+    self.pending_refresh_bbox = nil
     self.view:paintTo(Screen.bb, 0, 0)  -- also paints our strokes
     local x, y, w, h = self:erasedStrokesRefreshRect(deleted)
     if not x then
