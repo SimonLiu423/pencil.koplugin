@@ -38,6 +38,8 @@ local function makePencil()
             "saveStrokes", "flushRawInk", "repaintErased" }) do
         pencil[name] = function() end
     end
+    function pencil:getCurrentPage() return 1 end
+    function pencil:isOverlayActive() return false end
     return pencil
 end
 
