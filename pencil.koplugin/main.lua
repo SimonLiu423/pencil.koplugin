@@ -4588,6 +4588,7 @@ function Pencil:saveStrokes()
     local ok = f ~= nil
     if f then
         ok, err = f:write(content)
+        if ok then ok, err = f:flush() end  -- a full disk only shows here
         if ok then require("ffi/util").fsyncOpenedFile(f) end
         local closed, close_err = f:close()
         if ok and not closed then ok, err = false, close_err end
