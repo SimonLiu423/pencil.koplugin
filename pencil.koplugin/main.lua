@@ -623,10 +623,9 @@ function Pencil:routeStylusSlot(input, slot)
             self:cancelColorPickerTimer()
             if not overlay and self:openTappedHighlight() then
                 self.current_stroke = nil
-                UIManager:setDirty(self.view, "ui")  -- take the dot off the page
+                UIManager:setDirty(self.ui.dialog or self.ui, "ui")  -- take the dot off the page
             else
                 self:endRawStroke()
-                self.last_ink_time = time.now()
             end
             if self.input_debug_mode then
                 self:writeDebugLog("=== PEN UP ===")
@@ -769,7 +768,7 @@ function Pencil:openTappedHighlight()
     local contact = self.contact
     self.contact = nil
     if not self.tap_highlight or not contact or contact.moved or self.current_tool ~= TOOL_PEN or self.side_button_down then return false end
-    if not self:findHighlightAtScreenPos(contact.x, contact.y) then return false end
+    if not self.ui.highlight or self.ui.highlight.hold_pos then return false end
     if time.to_ms(time.now() - contact.time) > TAP_MAX_MS then return false end
     if self.last_ink_time and time.to_ms(contact.time - self.last_ink_time) < TAP_AFTER_INK_MS then return false end
     return self.ui.highlight:onTap(nil, { pos = Geom:new{ x = contact.x, y = contact.y, w = 0, h = 0 } }) == true
@@ -784,6 +783,7 @@ function Pencil:endRawStroke()
     end
     if self.current_stroke and #self.current_stroke.points >= 1 then
         self.current_stroke._hl_cover = nil  -- only needed while drawing
+        self.last_ink_time = time.now()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
         table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
