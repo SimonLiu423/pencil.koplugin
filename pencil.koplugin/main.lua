@@ -1063,8 +1063,7 @@ function Pencil:loadSettings()
     local settings = G_reader_settings:readSetting("pencil_annotation_settings") or {}
     -- Always start with pencil tool when opening a book
     self.current_tool = TOOL_PEN
-    -- Input debug mode: log all input details
-    self.input_debug_mode = settings.input_debug_mode or false
+    self.input_debug_mode = false
     -- Experimental features
     self.experimental_bookmark_sync = settings.experimental_bookmark_sync or false
     -- Swap eraser and highlighter
@@ -1100,7 +1099,6 @@ end
 -- Save plugin settings
 function Pencil:saveSettings()
     G_reader_settings:saveSetting("pencil_annotation_settings", {
-        input_debug_mode = self.input_debug_mode,
         experimental_bookmark_sync = self.experimental_bookmark_sync,
         experimental_pen_width = self.experimental_pen_width,
         experimental_color_picker = self.experimental_color_picker,
@@ -1367,13 +1365,12 @@ function Pencil:addToMainMenu(menu_items)
             },
             {
                 text = _("Input debug mode"),
-                help_text = _("Enable detailed logging of input events to help diagnose stylus detection issues."),
+                help_text = _("Log input events until this book closes, to help diagnose stylus detection issues. Logging can slow down writing."),
                 checked_func = function()
                     return self.input_debug_mode
                 end,
                 callback = function()
                     self.input_debug_mode = not self.input_debug_mode
-                    self:saveSettings()
                     if self.input_debug_mode then
                         -- Initialize debug logging
                         self:initDebugLog()
