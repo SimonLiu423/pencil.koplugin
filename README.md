@@ -103,6 +103,12 @@ In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carr
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
 
+### Tap highlights with the pen
+
+When enabled, tapping a KOReader text highlight with the pen opens its menu, as a finger tap does. A tap within 1.5 seconds of writing still draws a dot, so i-dots and periods on highlighted text stay ink.
+
+**To enable:** Pencil menu > Experimental > Tap highlights with the pen
+
 ### Bookmark Sync
 
 When enabled, the plugin automatically groups your pencil strokes into logical annotations (based on timing and proximity) and creates KOReader bookmarks for each one. This means annotated pages show up in the **Bookmarks menu**, so you can quickly navigate back to pages you've written on.
