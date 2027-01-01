@@ -7,13 +7,13 @@ Pure functions for stroke geometry calculations.
 
 local Geometry = {}
 
---- Check if a point is near any point in a stroke.
+--- Check if a point is near the line a stroke draws.
 -- Uses squared distance comparison to avoid sqrt for performance.
 -- @param px X coordinate of point to check
 -- @param py Y coordinate of point to check
 -- @param stroke Table with points array
 -- @param threshold Distance threshold (default 20)
--- @return boolean True if point is within threshold of any stroke point
+-- @return boolean True if point is within threshold of the stroke
 function Geometry.isPointNearStroke(px, py, stroke, threshold)
     if not stroke or not stroke.points then
         return false
@@ -22,12 +22,21 @@ function Geometry.isPointNearStroke(px, py, stroke, threshold)
     threshold = threshold or 20
     local threshold_sq = threshold * threshold
 
+    -- A fast pen leaves its points far apart, so measure to the lines between them.
+    local prev = stroke.points[1]
     for _, point in ipairs(stroke.points) do
-        local dx = px - point.x
-        local dy = py - point.y
+        local lx, ly = point.x - prev.x, point.y - prev.y
+        local len_sq = lx * lx + ly * ly
+        local t = 0
+        if len_sq > 0 then
+            t = math.max(0, math.min(1, ((px - prev.x) * lx + (py - prev.y) * ly) / len_sq))
+        end
+        local dx = px - (prev.x + t * lx)
+        local dy = py - (prev.y + t * ly)
         if dx * dx + dy * dy <= threshold_sq then
             return true
         end
+        prev = point
     end
     return false
 end
