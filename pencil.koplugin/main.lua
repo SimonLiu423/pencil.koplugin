@@ -52,6 +52,7 @@ local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while 
 
 -- How long the panel takes to finish erasing ink, plus some slack
 local ERASE_SETTLE_DELAY_S = 0.5
+local ERASE_REFRESH_S = 0.4  -- how long the panel takes to erase
 
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
@@ -3946,8 +3947,34 @@ function Pencil:isPointNearStroke(px, py, stroke, threshold)
     return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
 end
 
--- Take just-deleted strokes off the screen without leaving a ghost.
+-- Take just-deleted strokes off the screen without leaving a ghost. Strokes
+-- erased while the panel is busy with the last ones wait and go together:
+-- overlapping refreshes leave ghosts and hold up the pen for 0.4 s each.
 function Pencil:repaintErased(deleted)
+    self.erased_strokes = self.erased_strokes or {}
+    for _, stroke in ipairs(deleted) do
+        table.insert(self.erased_strokes, stroke)
+    end
+    self.refresh_erased = self.refresh_erased or function() self:refreshErased() end
+    UIManager:unschedule(self.refresh_erased)
+    local wait = self.panel_busy_until and time.to_number(self.panel_busy_until - time.now()) or 0
+    if wait > 0 then
+        -- The follow-up would take these strokes away first, leaving a ghost.
+        if self.settle_erased then UIManager:unschedule(self.settle_erased) end
+        UIManager:scheduleIn(wait, self.refresh_erased)
+    else
+        self:refreshErased()
+    end
+end
+
+function Pencil:refreshErased()
+    local deleted = self.erased_strokes
+    self.erased_strokes = nil
+    if self:isOverlayActive() then  -- opened while the strokes waited
+        self:cancelErasedRefresh()
+        UIManager:setDirty(self.ui.dialog or self.ui, "full")
+        return
+    end
     -- The refresh due after writing would interrupt this one and leave a ghost.
     self:cancelPendingRefresh()
     self.pending_refresh_bbox = nil
@@ -3963,6 +3990,7 @@ function Pencil:repaintErased(deleted)
         -- doesn't hold up the pen for 0.3 s like refreshPartial.
         x, y, w, h = Screen:calculateRealCoordinates(x, y, w, h)
         Screen:mech_refresh(false, Screen.waveform_night, x, y, w, h)
+        self.panel_busy_until = time.now() + time.s(ERASE_REFRESH_S)
         self:scheduleErasedSettle(deleted)
     else
         Screen:refreshUI(x, y, w, h)
@@ -3983,12 +4011,15 @@ function Pencil:scheduleErasedSettle(deleted)
         if not x then return end
         Screen:refreshFast(x, y, w, h)
         UIManager:setDirty(self.view, "ui", Geom:new{ x = x, y = y, w = w, h = h })  -- the fast refresh dulls colors
+        self.panel_busy_until = time.now() + time.s(ERASE_REFRESH_S)
     end
     UIManager:unschedule(self.settle_erased)
     UIManager:scheduleIn(ERASE_SETTLE_DELAY_S, self.settle_erased)
 end
 
-function Pencil:cancelErasedSettle()
+function Pencil:cancelErasedRefresh()
+    if self.refresh_erased then UIManager:unschedule(self.refresh_erased) end
+    self.erased_strokes = nil
     if self.settle_erased then UIManager:unschedule(self.settle_erased) end
     self.unsettled_strokes = nil
 end
@@ -4628,7 +4659,7 @@ function Pencil:onCloseDocument()
 
     -- Cancel any pending refresh
     self:cancelPendingRefresh()
-    self:cancelErasedSettle()
+    self:cancelErasedRefresh()
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
@@ -4663,6 +4694,7 @@ function Pencil:onCloseDocument()
 end
 
 function Pencil:onSuspend()
+    self:cancelErasedRefresh()
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
     -- across a device sleep. The debounced save only runs once writing
     -- pauses, so ink from the last moments before sleep may not be on disk.
@@ -4717,7 +4749,7 @@ function Pencil:onPageUpdate(pageno)
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
-    self:cancelErasedSettle()
+    self:cancelErasedRefresh()
     -- Clear any in-progress stroke when page changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
