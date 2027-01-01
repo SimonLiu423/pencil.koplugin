@@ -633,6 +633,7 @@ function Pencil:teardownStylusCallback()
 
     self.stylus_callback_registered = false
     self.pen_down = false
+    self.owns_contact = false
     logger.info("Pencil: stylus callback unregistered")
 end
 
@@ -1893,7 +1894,11 @@ function Pencil:scheduleDeferredWork()
     self:cancelPendingSave()
     local action
     action = function()
-        if self.pending_save == action then self.pending_save = nil end
+        if self.owns_contact then
+            UIManager:scheduleIn(self.save_delay_ms / 1000, action)
+            return
+        end
+        self.pending_save = nil
         self:flushDirtyGroups()
         -- New ink's bookmark is only added here, so fold the page corner now
         -- rather than on the next page turn.
@@ -3460,7 +3465,12 @@ function Pencil:scheduleGroupImageCapture(group, delay)
 
     self:cancelGroupImageCapture(group.id)
 
-    local cb = function()
+    local cb
+    cb = function(force)
+        if not force and self.owns_contact then
+            UIManager:scheduleIn(self.save_delay_ms / 1000, cb)
+            return
+        end
         self.pending_image_captures[group.id] = nil
         -- The group might have been deleted by the eraser by now.
         local current = nil
@@ -3501,7 +3511,7 @@ function Pencil:flushPendingCaptures()
     self.pending_image_captures = {}
     for _, cb in pairs(pending) do
         UIManager:unschedule(cb)
-        local ok, err = pcall(cb)
+        local ok, err = pcall(cb, true)
         if not ok then
             logger.warn("Pencil: flushPendingCaptures error:", err)
         end
