@@ -26,6 +26,7 @@ Rotating the device is handled: annotations written in the other orientation sho
 - **Eraser end**: Flip your stylus over to erase strokes instantly. It also removes KOReader text highlights it touches
 - **Highlighter**: Hold the stylus side button and drag to draw a highlighter stroke (or a KOReader text highlight, with the experimental option below); tap the side button to toggle pencil/eraser
 - **Swap Eraser/Highlighter**: Swap the roles of the eraser end and the side button from the menu, if your stylus reports them the other way round
+- **Highlight menu**: Tap a KOReader text highlight with the pen to open its menu, as with a finger. A tap within 1.5 seconds of writing still draws a dot, so i-dots on highlighted text stay ink. Can be turned off in the Pencil menu
 - **Undo**: Undo your last stroke or eraser action
 - **Clear strokes**: Clear annotations for the current page or the entire document
 - **Annotation grouping**: Strokes are automatically grouped into logical annotations based on timing and proximity
