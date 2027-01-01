@@ -50,6 +50,10 @@ local TOOL_ERASER = "eraser"
 local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
 local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while "still"
 
+-- How long the panel takes to finish erasing ink, plus some slack
+local ERASE_SETTLE_DELAY_S = 0.5
+local ERASE_REFRESH_S = 0.4  -- how long the panel takes to erase
+
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
 local GROUP_SPATIAL_THRESHOLD = 200 -- pixels between bboxes to be grouped
@@ -402,7 +406,6 @@ function Pencil:routeStylusSlot(input, slot)
         end
         self.eraser_button_active = false
         self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
     end
 
     -- Eraser mode (from eraser end or hardware button) - works even if pencil disabled
@@ -417,18 +420,11 @@ function Pencil:routeStylusSlot(input, slot)
                 for _, stroke in ipairs(deleted) do
                     table.insert(self.eraser_button_deleted, stroke)
                 end
-                self.view:paintTo(Screen.bb, 0, 0)
-                self:paintTo(Screen.bb, 0, 0)
-                local rx, ry, rw, rh = self:erasedStrokesRefreshRect(deleted)
-                if rx then
-                    Screen:refreshFast(rx, ry, rw, rh)
-                else
-                    Screen:refreshFast(0, 0, Screen:getWidth(), Screen:getHeight())
-                end
+                self:repaintErased(deleted)
             end
             -- Also remove any native KOReader text highlight at this position.
             -- removeItemByIndex emits AnnotationsModified and triggers its own
-            -- repaint, so we don't need to mirror the refreshFast call above.
+            -- repaint, so we don't need to mirror the refresh above.
             if not overlay then
                 self:eraseHighlightAtScreenPos(x, y)
             end
@@ -517,15 +513,7 @@ function Pencil:routeStylusSlot(input, slot)
                     for _, stroke in ipairs(deleted) do
                         table.insert(self.eraser_deleted, stroke)
                     end
-                    -- Immediately repaint view and our strokes overlay, then refresh
-                    self.view:paintTo(Screen.bb, 0, 0)
-                    self:paintTo(Screen.bb, 0, 0)
-                    local rx, ry, rw, rh = self:erasedStrokesRefreshRect(deleted)
-                    if rx then
-                        Screen:refreshUI(rx, ry, rw, rh)
-                    else
-                        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-                    end
+                    self:repaintErased(deleted)
                     if self.input_debug_mode then
                         self:writeDebugLog(string.format("ERASED %d strokes at (%d, %d)", #deleted, x, y))
                     end
@@ -542,7 +530,6 @@ function Pencil:routeStylusSlot(input, slot)
                     self:commitErase(self.eraser_deleted)
                 end
                 self.eraser_deleted = nil
-                UIManager:setDirty(self.view, "ui")
                 if self.input_debug_mode then
                     self:writeDebugLog("=== ERASER UP ===")
                 end
@@ -1591,7 +1578,6 @@ function Pencil:onKeyRelease(key)
             self:commitErase(self.eraser_button_deleted)
         end
         self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
         return true
     end
 
@@ -1604,7 +1590,6 @@ function Pencil:onKeyRelease(key)
         self.eraser_button_active = false
         self.eraser_button_deleted = nil
         self.eraser_tool_active = false
-        UIManager:setDirty(self.view, "ui")
         return true
     end
 
@@ -1633,13 +1618,19 @@ function Pencil:undoLastStroke()
         -- Remove the stroke that was added
         local stroke_idx = self:findStrokeIndex(last_action.stroke)
         if stroke_idx and self.strokes[stroke_idx] then
-            table.remove(self.strokes, stroke_idx)
+            local stroke = table.remove(self.strokes, stroke_idx)
             self:rebuildPageIndex()
             self:rebuildAnnotationGroups()
             self:flushDirtyGroups()
             self:refreshDogear()
             self:saveStrokes()
-            UIManager:setDirty(self.ui, "ui")  -- self.view alone would only refresh the old picture
+            if stroke.page ~= self:getCurrentPage() then
+                UIManager:setDirty(self.ui, "ui")
+            elseif self:isOverlayActive() then  -- undo from the menu
+                UIManager:setDirty(self.ui, "full")
+            else
+                self:repaintErased({ stroke })
+            end
         end
     elseif last_action.type == "delete" then
         -- Restore deleted strokes
@@ -2784,13 +2775,7 @@ function Pencil:onDrawPan(ges)
             for _, stroke in ipairs(deleted) do
                 table.insert(self.eraser_deleted, stroke)
             end
-            self.view:paintTo(Screen.bb, 0, 0)
-            local rx, ry, rw, rh = self:erasedStrokesRefreshRect(deleted)
-            if rx then
-                Screen:refreshUI(rx, ry, rw, rh)
-            else
-                Screen:refreshUI()
-            end
+            self:repaintErased(deleted)
         end
         return true
     end
@@ -3860,7 +3845,7 @@ function Pencil:clearPageStrokes()
         text = T(_("Cleared %1 annotation(s) from page."), #deleted_strokes),
         timeout = 1,
     })
-    UIManager:setDirty(self.view, "ui")
+    UIManager:setDirty(self.ui, "full")
 end
 
 -- Clear all strokes
@@ -3879,7 +3864,7 @@ function Pencil:clearAllStrokes()
     -- Belt-and-suspenders: any leftover files get reaped.
     self:purgeOrphanImages()
 
-    UIManager:setDirty(self.view, "ui")
+    UIManager:setDirty(self.ui, "full")
 end
 
 -- Render a line segment using rectangles (since BlitBuffer has no native line drawing)
@@ -3967,6 +3952,82 @@ end
 -- Check if a point is near a stroke (for eraser)
 function Pencil:isPointNearStroke(px, py, stroke, threshold)
     return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
+end
+
+-- Take just-deleted strokes off the screen without leaving a ghost. Strokes
+-- erased while the panel is busy with the last ones wait and go together:
+-- overlapping refreshes leave ghosts and hold up the pen for 0.4 s each.
+function Pencil:repaintErased(deleted)
+    self.erased_strokes = self.erased_strokes or {}
+    for _, stroke in ipairs(deleted) do
+        table.insert(self.erased_strokes, stroke)
+    end
+    self.refresh_erased = self.refresh_erased or function() self:refreshErased() end
+    UIManager:unschedule(self.refresh_erased)
+    local wait = self.panel_busy_until and time.to_number(self.panel_busy_until - time.now()) or 0
+    if wait > 0 then
+        -- The follow-up would take these strokes away first, leaving a ghost.
+        if self.settle_erased then UIManager:unschedule(self.settle_erased) end
+        UIManager:scheduleIn(wait, self.refresh_erased)
+    else
+        self:refreshErased()
+    end
+end
+
+function Pencil:refreshErased()
+    local deleted = self.erased_strokes
+    self.erased_strokes = nil
+    if self:isOverlayActive() then  -- opened while the strokes waited
+        self:cancelErasedRefresh()
+        UIManager:setDirty(self.ui.dialog or self.ui, "full")
+        return
+    end
+    -- The refresh due after writing would interrupt this one and leave a ghost.
+    self:cancelPendingRefresh()
+    self.pending_refresh_bbox = nil
+    self.view:paintTo(Screen.bb, 0, 0)  -- also paints our strokes
+    local x, y, w, h = self:erasedStrokesRefreshRect(deleted)
+    if not x then
+        x, y, w, h = 0, 0, Screen:getWidth(), Screen:getHeight()
+    end
+    if Device:isKobo() and Device:isMTK() and Screen.waveform_night then
+        -- A ui or fast refresh leaves a ghost, and later partial ones skip it because
+        -- the panel already counts it as paper. The night waveform doesn't, in light
+        -- mode too. Called directly, it drives only the pixels that change, and
+        -- doesn't hold up the pen for 0.3 s like refreshPartial.
+        x, y, w, h = Screen:calculateRealCoordinates(x, y, w, h)
+        Screen:mech_refresh(false, Screen.waveform_night, x, y, w, h)
+        self.panel_busy_until = time.now() + time.s(ERASE_REFRESH_S)
+        self:scheduleErasedSettle(deleted)
+    else
+        Screen:refreshUI(x, y, w, h)
+    end
+end
+
+-- Once the refresh above is done, a fast one has to follow, even if the pen is
+-- writing again. Without it, the ghost comes back with the next ui refresh in
+-- night mode, and new ink there lags.
+function Pencil:scheduleErasedSettle(deleted)
+    self.unsettled_strokes = self.unsettled_strokes or {}
+    for _, stroke in ipairs(deleted) do
+        table.insert(self.unsettled_strokes, stroke)
+    end
+    self.settle_erased = self.settle_erased or function()
+        local x, y, w, h = self:erasedStrokesRefreshRect(self.unsettled_strokes)
+        self.unsettled_strokes = nil
+        if not x then return end
+        Screen:refreshFast(x, y, w, h)
+        self.panel_busy_until = time.now() + time.s(ERASE_REFRESH_S)
+    end
+    UIManager:unschedule(self.settle_erased)
+    UIManager:scheduleIn(ERASE_SETTLE_DELAY_S, self.settle_erased)
+end
+
+function Pencil:cancelErasedRefresh()
+    if self.refresh_erased then UIManager:unschedule(self.refresh_erased) end
+    self.erased_strokes = nil
+    if self.settle_erased then UIManager:unschedule(self.settle_erased) end
+    self.unsettled_strokes = nil
 end
 
 -- Screen-space refresh rect (x, y, w, h) covering a set of just-deleted
@@ -4604,6 +4665,7 @@ function Pencil:onCloseDocument()
 
     -- Cancel any pending refresh
     self:cancelPendingRefresh()
+    self:cancelErasedRefresh()
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
@@ -4638,6 +4700,7 @@ function Pencil:onCloseDocument()
 end
 
 function Pencil:onSuspend()
+    self:cancelErasedRefresh()
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
     -- across a device sleep. The debounced save only runs once writing
     -- pauses, so ink from the last moments before sleep may not be on disk.
@@ -4692,6 +4755,7 @@ function Pencil:onPageUpdate(pageno)
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
+    self:cancelErasedRefresh()
     -- Clear any in-progress stroke when page changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
