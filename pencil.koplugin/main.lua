@@ -568,6 +568,7 @@ function Pencil:routeStylusSlot(input, slot)
             local x, y = self:transformCoordinates(raw_x, raw_y)
             self.pen_x = x
             self.pen_y = y
+            self:addRawPoint(x, y)
             -- Only track picker state and schedule the 10Hz poll when the
             -- hold-pen-still gesture would actually produce something to
             -- show. Skipping these when both experimental pickers are off
@@ -732,24 +733,32 @@ function Pencil:addRawPoint(x, y)
 
     -- Periodic refresh of dirty region only
     local now = time.now()
-    if time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
+    if n == 1 or time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
         self.last_refresh_time = now
-        if self.dirty_region then
-            local r = self.dirty_region
-            -- Clamp to screen bounds
-            local rx = math.max(0, math.floor(r.x))
-            local ry = math.max(0, math.floor(r.y))
-            local rw = math.min(Screen:getWidth() - rx, math.ceil(r.w))
-            local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
-            -- Use UI refresh mode for proper color rendering on color e-ink
-            Screen:refreshUI(rx, ry, rw, rh)
-            self.dirty_region = nil
-        end
+        self:flushRawInk()
+    end
+end
+
+-- Push ink drawn since the last refresh to the panel
+function Pencil:flushRawInk()
+    local r = self.dirty_region
+    if not r or not self.current_stroke then return end
+    self.dirty_region = nil
+    local x, y = math.max(0, r.x), math.max(0, r.y)
+    local w = math.min(Screen:getWidth(), r.x + r.w) - x
+    local h = math.min(Screen:getHeight(), r.y + r.h) - y
+    if w <= 0 or h <= 0 then return end
+    if self.current_stroke.tool == TOOL_PEN and self.current_stroke.color_name == "Black" then
+        Screen:refreshFast(x, y, w, h)
+    else
+        -- Use UI refresh mode for proper color rendering on color e-ink
+        Screen:refreshUI(x, y, w, h)
     end
 end
 
 -- End stroke from raw input
 function Pencil:endRawStroke()
+    self:flushRawInk()
     if self.input_debug_mode then
         self:writeDebugLog(string.format("endRawStroke: current_stroke=%s points=%d",
             tostring(self.current_stroke ~= nil),
@@ -2418,6 +2427,7 @@ function Pencil:showColorPicker(x, y)
     -- The user was holding still to trigger color picker, not intentionally drawing
     if self.current_stroke then
         self.current_stroke = nil
+        self.dirty_region = nil
         -- Repaint to remove the stroke from screen immediately
         self.view:paintTo(Screen.bb, 0, 0)
         self:paintTo(Screen.bb, 0, 0)
