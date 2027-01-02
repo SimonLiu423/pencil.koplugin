@@ -4556,8 +4556,8 @@ function Pencil:saveStrokes()
     -- compact Lua representation so repeated saves avoid re-packing and
     -- pretty-printing every stroke in the book. v3 and earlier still load via
     -- strokeFromSaved's fallback.
-    -- Write a new file and swap it in, so a crash, a full disk or a dead battery
-    -- halfway never costs the ink that was already saved.
+    -- Write a new file and swap it in, so a crash or a full disk halfway never costs
+    -- the ink that was already saved. On FAT, a power cut during the swap still can.
     local content = PencilGeometry.serializeStrokesFile(
         STROKES_FILE_VERSION, self.strokes, self.annotation_groups)
     local new_path = filepath .. ".new"
@@ -4566,7 +4566,7 @@ function Pencil:saveStrokes()
     if f then
         ok, err = f:write(content)
         if ok then ok, err = f:flush() end  -- a full disk only shows here
-        if ok then require("ffi/util").fsyncOpenedFile(f) end
+        if ok then ok, err = require("ffi/util").fsyncOpenedFile(f) end
         local closed, close_err = f:close()
         if ok and not closed then ok, err = false, close_err end
     end
