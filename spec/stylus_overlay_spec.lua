@@ -125,14 +125,15 @@ describe("stylus callback and overlays", function()
         assert.equals(1, pencil.ended)
     end)
 
-    it("hands the next contact to an overlay even if a lift left pen_down set", function()
+    it("ends the stroke when the pen's lift arrives as the eraser end", function()
         local pencil = makePencil()
         down(pencil, 100, 100)
-        -- The pen lifts as the eraser end. That lift goes through the eraser
-        -- branch, which leaves the pen stroke's pen_down set.
         assert.is_true(pencil:handleStylusSlot(nil, { id = -1, x = 100, y = 100, tool = TOOL_TYPE_ERASER }))
-        assert.is_true(pencil.pen_down)
+        assert.equals(1, pencil.ended)
 
+        down(pencil, 300, 50)
+        assert.equals(2, pencil.started)
+        lift(pencil, 300, 50)
         pencil.overlay = true
 
         assert.is_false(down(pencil, 300, 50))
