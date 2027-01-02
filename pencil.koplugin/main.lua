@@ -689,14 +689,6 @@ function Pencil:addRawPoint(x, y)
     local width = self.current_stroke.width
     local is_highlighter = self.current_stroke.tool == TOOL_HIGHLIGHTER
     local color = self._stroke_draw_color
-    if not color then
-        color = self.current_stroke.color
-        if not is_highlighter and Screen.night_mode
-                and self.current_stroke.color_name ~= "Black"
-                and self.current_stroke.color_name ~= "Gray" and color then
-            color = color:invert()
-        end
-    end
     local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
 
     -- Draw to framebuffer and track dirty region
