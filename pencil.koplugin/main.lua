@@ -2407,7 +2407,9 @@ function ColorPickerWidget:paintTo(bb, x, y)
 end
 
 function ColorPickerWidget:onCloseWidget()
-    UIManager:setDirty(nil, "ui", self.dimen)
+    -- In dark mode, "ui" (partial AUTO) leaves a shadow of the bright picker
+    -- frame on the dark page; a scoped "flashui" clears just the picker box.
+    UIManager:setDirty(nil, Screen.night_mode and "flashui" or "ui", self.dimen)
 end
 
 -- Show color picker popup near the pen position
@@ -2508,8 +2510,6 @@ function Pencil:showColorPicker(x, y)
             plugin.color_picker_showing = false
             UIManager:close(plugin.color_picker_widget)
             plugin.color_picker_widget = nil
-            -- Refresh to clean up
-            UIManager:setDirty(plugin.view, "ui")
         end,
     }
 
