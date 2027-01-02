@@ -362,6 +362,12 @@ function Pencil:handleStylusSlot(input, slot)
         if handled then self.owns_contact = true end
     else
         self.owns_contact = false
+        -- A pen's lift can arrive tagged as the eraser, which skips the usual pen-up.
+        if self.pen_down and not self.erasing then
+            self.pen_down = false
+            self:cancelColorPickerTimer()
+            self:endRawStroke()
+        end
     end
     return handled
 end
