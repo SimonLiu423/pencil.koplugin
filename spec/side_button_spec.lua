@@ -46,6 +46,9 @@ local stubs = {
     ["ui/geometry"] = {
         new = function(_, o) return o end,
     },
+    ["device"] = setmetatable({
+        input = { gesture_detector = { PAN_THRESHOLD = 66 } },
+    }, { __index = function() return make_stub() end }),
 }
 
 -- package.loaders in Lua 5.1 (CI), package.searchers in newer Lua.
@@ -122,6 +125,14 @@ describe("stylus side button (real main.lua)", function()
         assert.is_false(p.highlighting)
     end)
 
+    it("a button press that arrives after the pen's first sample does not toggle the tool", function()
+        local p = new_pencil({ text_highlight = true })
+        p:handleStylusSlot(nil, { id = 1, x = 10, y = 10, tool = TOOL_TYPE_HIGHLIGHTER })
+        p:onStylusButtonPress()
+        p:onStylusButtonRelease()
+        assert.are.equal("pen", p.current_tool)
+    end)
+
     it("quick press without drawing still toggles pen and eraser", function()
         local p = new_pencil({ text_highlight = true })
         p:onStylusButtonPress()
@@ -134,81 +145,79 @@ describe("stylus side button (real main.lua)", function()
     end)
 end)
 
--- A reader whose ReaderHighlight records what the side-button path asks of it.
-local function new_reader(opts)
+-- A pen on a reader whose ReaderHighlight records the gestures it gets.
+local function new_selecting_pencil(opts)
     local calls = {}
-    local rh = {
-        onHoldPan = function(self, _, ges)
-            table.insert(calls, { "onHoldPan", ges.pos.x, ges.pos.y })
-            self.selected_text = { text = "two pages", pos0 = "start", pos1 = "next page" }
-            return opts.hold_pan_result
-        end,
-        saveHighlight = function() table.insert(calls, { "saveHighlight" }) end,
-        _resetHoldTimer = function() end,
-        clear = function() table.insert(calls, { "clear" }) end,
-    }
-    local ui = {
-        highlight = rh,
-        view = {
-            highlight = { temp = {} },
-            screenToPageTransform = function(_, pos) return { x = pos.x, y = pos.y, page = 6 } end,
-        },
-        document = {
-            getWordFromPosition = function()
-                return { word = "open", pos0 = "start", pos1 = "start+4", sbox = {} }
-            end,
-            getTextFromPositions = function()
-                table.insert(calls, { "getTextFromPositions" })
-                return { text = "this page", pos0 = "start", pos1 = "end" }
-            end,
-        },
-    }
-    return ui, rh, calls
-end
-
-local function new_highlighting_pencil(ui)
-    local p = setmetatable({ ui = ui, highlighting = false }, { __index = Pencil })
+    local p = new_pencil({ text_highlight = true })
+    p.startTextHighlight, p.extendTextHighlight, p.finishTextHighlight = nil, nil, nil
     p.transformCoordinates = function(_, x, y) return x, y end
-    return p
+    p.menu_open = false
+    p.isOverlayActive = function(self) return self.menu_open end
+    p.ui = { highlight = {
+        onHold = function(self, _, ges)
+            table.insert(calls, { "hold", ges.pos.x, ges.pos.y })
+            self.hold_pos = not opts.nothing_there and ges.pos or nil
+        end,
+        onHoldPan = function(_, _, ges) table.insert(calls, { "pan", ges.pos.x, ges.pos.y }) end,
+        onHoldRelease = function()
+            table.insert(calls, { "release" })
+            p.menu_open = true
+        end,
+    } }
+    return p, calls
 end
 
-describe("side button highlight across pages (real main.lua)", function()
-    it("starts with the state KOReader's corner scroll needs", function()
-        local ui, rh = new_reader({})
-        rh.allow_hold_pan_corner_scroll = true
-        rh.was_in_some_corner = true
-        new_highlighting_pencil(ui):startTextHighlight(10, 20)
-        assert.are.equal("start", rh.selected_text_start_xpointer)
-        assert.is_false(rh.allow_hold_pan_corner_scroll)
-        assert.is_nil(rh.was_in_some_corner)
+local function touch(p, x, y, tool)
+    return p:handleStylusSlot(nil, { id = 1, x = x, y = y, tool = tool or TOOL_TYPE_HIGHLIGHTER })
+end
+local function lift(p, tool)
+    return p:handleStylusSlot(nil, { id = -1, tool = tool or TOOL_TYPE_HIGHLIGHTER })
+end
+
+describe("selecting text with the side button (real main.lua)", function()
+    it("is a hold, drag and release to KOReader", function()
+        local p, calls = new_selecting_pencil({})
+        p:onStylusButtonPress()
+        touch(p, 10, 20)
+        touch(p, 300, 20)
+        touch(p, 300, 20)  -- at rest: a repeated pan could restart the long-hold timer
+        touch(p, 50, 20)   -- back to a word close to the first
+        lift(p)
+        assert.are.same({ { "hold", 10, 20 }, { "pan", 300, 20 }, { "pan", 50, 20 }, { "release" } }, calls)
     end)
 
-    it("extends the selection through ReaderHighlight:onHoldPan", function()
-        local ui, rh, calls = new_reader({})
-        local p = new_highlighting_pencil(ui)
-        p:startTextHighlight(10, 20)
-        p:extendTextHighlight(1200, 1600)
-        assert.are.same({ { "onHoldPan", 1200, 1600 } }, calls)
-        assert.are.equal("two pages", rh.selected_text.text)
+    it("doesn't turn a word into a drag when the pen trembles", function()
+        local p, calls = new_selecting_pencil({})
+        touch(p, 10, 20)
+        touch(p, 40, 50)
+        lift(p)
+        assert.are.same({ { "hold", 10, 20 }, { "release" } }, calls)
     end)
 
-    it("still highlights within the page when long-press is set to do nothing", function()
-        local ui, rh, calls = new_reader({ hold_pan_result = false })
-        local p = new_highlighting_pencil(ui)
-        p:startTextHighlight(10, 20)
-        p:extendTextHighlight(300, 40)
-        assert.are.equal("getTextFromPositions", calls[2][1])
-        assert.are.equal("this page", rh.selected_text.text)
+    it("ends when the lift comes in as the eraser's", function()
+        local p, calls = new_selecting_pencil({})
+        touch(p, 10, 20)
+        lift(p, 2)
+        assert.are.equal("release", calls[2][1])
+        assert.is_false(p.eraser_button_active)
     end)
 
-    it("saves before clearing, which returns to page mode", function()
-        local ui, _, calls = new_reader({})
-        local p = new_highlighting_pencil(ui)
-        p:startTextHighlight(10, 20)
-        p:extendTextHighlight(1200, 1600)
-        p:finishTextHighlight()
-        assert.are.equal("saveHighlight", calls[2][1])
-        assert.are.equal("clear", calls[3][1])
-        assert.is_false(p.highlighting)
+    it("keeps the contact, without ink, when there was nothing to select", function()
+        local p, calls = new_selecting_pencil({ nothing_there = true })
+        touch(p, 10, 20)
+        assert.is_true(touch(p, 20, 20, TOOL_TYPE_PEN))  -- button released first
+        assert.is_true(lift(p, TOOL_TYPE_PEN))
+        assert.are.same({ { "hold", 10, 20 } }, calls)
+        assert.is_nil(rawget(p, "current_stroke"))
+    end)
+
+    it("doesn't leave the button down when it's released under the menu", function()
+        local p = new_selecting_pencil({})
+        p:onStylusButtonPress()
+        touch(p, 10, 20)
+        lift(p)
+        p:onStylusButtonRelease()
+        assert.is_false(p.side_button_down)
+        assert.are.equal("pen", p.current_tool)
     end)
 end)
