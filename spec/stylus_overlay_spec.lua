@@ -144,7 +144,7 @@ describe("stylus callback and overlays", function()
         pencil.hold_to_select = true
         pencil.ui = { highlight = {
             view = { highlight = {} },
-            onHold = function() table.insert(calls, "hold") return true end,
+            onHold = function(self) self.hold_pos = {} table.insert(calls, "hold") return true end,
             onHoldPan = function() table.insert(calls, "pan") end,
             onHoldRelease = function() table.insert(calls, "release") end,
         } }

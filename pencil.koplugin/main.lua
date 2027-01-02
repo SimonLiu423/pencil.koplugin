@@ -656,7 +656,7 @@ function Pencil:teardownStylusCallback()
         Input:unregisterStylusCallback()
     end
 
-    self.holding_text = false
+    self:dropHeldText()
     self.stylus_callback_registered = false
     self.pen_down = false
     logger.info("Pencil: stylus callback unregistered")
@@ -796,7 +796,7 @@ function Pencil:holdText(x, y)
     end
     if not self:isWordAt(x, y) then return false end
     if not highlight:onHold(nil, { pos = Geom:new{ x = x, y = y, w = 0, h = 0 } }) then return false end
-    self.holding_text = true
+    self.holding_text = highlight.hold_pos ~= nil  -- nil if it opened an image instead
     self.contact = nil
     self.current_stroke = nil
     UIManager:setDirty(self.ui.dialog or self.ui, "ui")  -- take the dot off the page
@@ -826,6 +826,16 @@ function Pencil:releaseHeldText()
     -- As after a long final hold: always the full menu, whatever long-press is set to do.
     self.ui.highlight.long_hold_reached = true
     self.ui.highlight:onHoldRelease()
+end
+
+-- For when the lift will never arrive
+function Pencil:dropHeldText()
+    self:cancelColorPickerTimer()
+    if not self.holding_text then return end
+    self.holding_text = false
+    self.pen_down = false
+    self.ui.highlight:_resetHoldTimer(true)
+    self.ui.highlight:clear()
 end
 
 -- End stroke from raw input
@@ -2084,6 +2094,7 @@ function Pencil:checkColorPickerTrigger()
     -- Without one of these, holding the pen still does nothing.
     if not (self.experimental_color_picker or self.experimental_pen_width or self.hold_to_select) then return end
     if not self.color_picker_start_time then return end
+    if not self.owns_contact then return self:cancelColorPickerTimer() end  -- lifted as the eraser
     if self.color_picker_showing or self:isOverlayActive() then return end
 
     local elapsed_ms = time.to_ms(time.now() - self.color_picker_start_time)
@@ -4739,6 +4750,7 @@ function Pencil:onCloseDocument()
 end
 
 function Pencil:onSuspend()
+    self:dropHeldText()
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
     -- across a device sleep. The debounced save only runs once writing
     -- pauses, so ink from the last moments before sleep may not be on disk.
@@ -4790,6 +4802,7 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    self:cancelColorPickerTimer()
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
@@ -4818,6 +4831,7 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self:cancelColorPickerTimer()
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
