@@ -4619,7 +4619,7 @@ function Pencil:onCloseDocument()
     self.dirty_groups = nil
 
     -- Save any in-progress stroke
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         logger.info("Pencil: saving in-progress stroke before close")
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
@@ -4703,7 +4703,7 @@ function Pencil:onPageUpdate(pageno)
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
     -- Clear any in-progress stroke when page changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
         -- everything in self.strokes, so drop any queued debounced save first.
         self:cancelPendingSave()
@@ -4728,7 +4728,7 @@ end
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
     -- Clear any in-progress stroke when position changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         self:cancelPendingSave()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
