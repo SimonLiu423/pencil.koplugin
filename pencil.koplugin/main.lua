@@ -379,6 +379,17 @@ function Pencil:routeStylusSlot(input, slot)
             tostring(self.eraser_button_active)))
     end
 
+    -- A text selection keeps its contact until the lift, even if the side
+    -- button is released first or the lift comes in as the eraser's.
+    if self.highlighting then
+        if slot.id and slot.id >= 0 then
+            self:extendTextHighlight(slot.x or 0, slot.y or 0)
+        else
+            self:finishTextHighlight()
+        end
+        return true
+    end
+
     -- Leave new contacts to a menu or overlay on top of the reader. A contact
     -- that started on the page is still followed to its lift if an overlay
     -- opens meanwhile, like the color picker shown while the pen is held
@@ -440,21 +451,11 @@ function Pencil:routeStylusSlot(input, slot)
 
     -- Native text-highlight path: runs before any draw/stroke logic.
     -- When input.lua has promoted slot.tool to HIGHLIGHTER (side button held),
-    -- route pen events through KOReader's ReaderHighlight instead of creating
-    -- a freehand stroke. Sticky: once we enter, we stay until pen lift even
-    -- if the side button is released mid-drag.
-    if self.experimental_text_highlight
-            and (slot.tool == TOOL_TYPE_HIGHLIGHTER or self.highlighting) then
-        local current_slot_id = slot.id or -1
-        -- Mark the side button as used so its release isn't treated as a
-        -- quick press (which would toggle to the eraser).
+    -- KOReader selects text with the pen instead of us drawing a stroke.
+    if self.experimental_text_highlight and slot.tool == TOOL_TYPE_HIGHLIGHTER and not overlay then
         self.side_button_used_for_highlight = true
-        if current_slot_id >= 0 and not self.highlighting then
+        if slot.id and slot.id >= 0 then
             self:startTextHighlight(slot.x or 0, slot.y or 0)
-        elseif current_slot_id >= 0 and self.highlighting then
-            self:extendTextHighlight(slot.x or 0, slot.y or 0)
-        elseif current_slot_id < 0 and self.highlighting then
-            self:finishTextHighlight()
         end
         return true
     end
@@ -782,160 +783,44 @@ function Pencil:endRawStroke()
     self.current_stroke = nil
 end
 
--- Paint the in-progress text selection as "invert" rectangles while a
--- highlight drag is active. Mirrors what KOReader does during a normal
--- finger long-press+drag: the reader's paintTo iterates
--- self.view.highlight.temp[page] and inversion-paints each sbox. All we
--- have to do is populate that table with our current sboxes, then
--- setDirty so a repaint runs.
-function Pencil:_paintTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight and self.ui.highlight) then
-        return
-    end
-    local rh = self.ui.highlight
-    local temp = self.ui.view.highlight.temp
-    -- Reset any previous frame's temp entries so stale sboxes from earlier
-    -- in the drag don't linger after the selection shrinks.
-    for k in pairs(temp) do temp[k] = nil end
-    if rh.selected_text and rh.selected_text.sboxes and #rh.selected_text.sboxes > 0 then
-        local page_key = rh.hold_pos and rh.hold_pos.page or 1
-        temp[page_key] = rh.selected_text.sboxes
-    end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Clear the in-progress selection preview. Called on pen lift before we
--- persist the selection as a saved highlight (which then paints itself
--- via drawSavedHighlight instead of via temp).
-function Pencil:_clearTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight) then return end
-    local temp = self.ui.view.highlight.temp
-    for k in pairs(temp) do temp[k] = nil end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Start a native KOReader text-highlight selection at a raw stylus position.
--- Called from handleStylusSlot when slot.tool has been promoted to HIGHLIGHTER
--- by input.lua (i.e., the side button is held during a pen contact).
---
--- Manipulates self.ui.highlight (ReaderHighlight) directly because there is
--- no public "start programmatic selection" API — the standard entry points
--- (onHold / onHoldPan) do extra work (panel-zoom probing, gesture wiring)
--- that we don't need and that would interact badly with our stylus-sourced
--- events. The methods we do call (getWordFromPosition / getTextFromPositions
--- / saveHighlight) are the same ones KOReader itself invokes internally.
+-- Select text with the side button held: hand the contact to ReaderHighlight as
+-- a finger's hold, drag and release. What follows is then up to the reader's
+-- long-press settings, including the full menu after a long hold.
 function Pencil:startTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
-    end
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end  -- Tap outside any page area
-
-    local rh = self.ui.highlight
-    rh.hold_pos = page_pos
-
-    local ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, page_pos)
-    if ok and word and word.pos0 and word.pos1 then
-        rh.selected_text = {
-            text = word.word or "",
-            pos0 = word.pos0,
-            pos1 = word.pos1,
-            sboxes = word.sbox and { word.sbox } or {},
-            pboxes = word.pbox and { word.pbox } or {},
-        }
-    else
-        rh.selected_text = nil
-    end
-    -- State ReaderHighlight:onHold sets up for onHoldPan's corner scroll
-    -- (see extendTextHighlight). The start xpointer is only there in EPUBs.
-    rh.selected_text_start_xpointer = ok and word and word.pos0 or nil
-    rh.allow_hold_pan_corner_scroll = false
-    rh.was_in_some_corner = nil
-
+    local x, y = self:transformCoordinates(raw_x, raw_y)
     self.highlighting = true
-    -- Prevent the drawing-path pen-down branch from also firing on subsequent
-    -- events for this contact.
     self.pen_down = true
-
-    -- Show the first-word preview immediately.
-    self:_paintTempSelection()
+    self.pen_x, self.pen_y = x, y
+    self.highlight_x, self.highlight_y = x, y
+    self:cancelColorPickerTimer()
+    if self.current_stroke then  -- the button was pressed just after the pen touched down
+        self.current_stroke = nil
+        UIManager:setDirty(self.ui.dialog or self.ui, "ui")
+    end
+    self.ui.highlight:onHold(nil, { pos = Geom:new{ x = x, y = y, w = 0, h = 0 } })
 end
 
--- Extend the active text-highlight selection to a new raw stylus position.
--- Called on each stylus slot update while self.highlighting is true.
 function Pencil:extendTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
+    local x, y = self:transformCoordinates(raw_x, raw_y)
+    if x == self.pen_x and y == self.pen_y or self:isOverlayActive() then return end
+    self.pen_x, self.pen_y = x, y
+    if self.highlight_x then
+        -- As for a finger: any drag, however small, turns a word into a text selection.
+        local threshold = Device.input.gesture_detector.PAN_THRESHOLD
+        if math.abs(x - self.highlight_x) < threshold and math.abs(y - self.highlight_y) < threshold then return end
+        self.highlight_x = false
     end
-    local rh = self.ui.highlight
-    if not rh.hold_pos then return end
-
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-
-    -- Let ReaderHighlight extend the selection as it does for a finger
-    -- long-press drag. In EPUBs, that scrolls on to the next page when the
-    -- pen goes into the bottom right corner (back at the top left), so a
-    -- highlight can cross pages. Lifting undoes the scroll (rh:clear() in
-    -- finishTextHighlight). It returns false when long-press is set to "Do
-    -- nothing"; we still highlight then, within the page.
-    local ok_pan, handled = pcall(rh.onHoldPan, rh, nil,
-        { pos = Geom:new{ x = screen_x, y = screen_y, w = 0, h = 0 } })
-    if not ok_pan then
-        logger.warn("Pencil: onHoldPan failed:", tostring(handled))
-    elseif handled ~= false then
-        self:_paintTempSelection()
-        return
-    end
-
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end
-    rh.holdpan_pos = page_pos
-
-    -- getTextFromPositions handles EPUB (xpointer) and PDF (x/y/page) shapes
-    -- and returns a selection dict with pos0/pos1/text/sboxes/pboxes.
-    local ok, selected = pcall(self.ui.document.getTextFromPositions,
-                               self.ui.document, rh.hold_pos, rh.holdpan_pos)
-    if ok and selected and selected.pos0 and selected.pos1 then
-        rh.selected_text = selected
-        -- Repaint preview with the new sboxes.
-        self:_paintTempSelection()
-    end
+    self.ui.highlight:onHoldPan(nil, { pos = Geom:new{ x = x, y = y, w = 0, h = 0 } })
 end
 
--- Persist the current selection as a KOReader highlight annotation and reset.
--- Called on slot.id transitioning to -1 (pen lift) while self.highlighting.
 function Pencil:finishTextHighlight()
-    local rh = self.ui and self.ui.highlight
-    local has_selection = rh and rh.selected_text
-        and rh.selected_text.pos0 and rh.selected_text.pos1
-
-    -- Clear the in-progress preview first; the saved highlight's own paint
-    -- path (drawSavedHighlight) will take over on the next frame.
-    self:_clearTempSelection()
-
-    if has_selection then
-        -- saveHighlight(false) builds the annotation item from self.selected_text
-        -- and calls self.ui.annotation:addItem(item) internally, handling the
-        -- PDF/EPUB item-shape difference. It emits AnnotationsModified itself,
-        -- so we do NOT emit a second one here — a userpatch may further wrap
-        -- this call to prompt for color, but that's not the plugin's concern.
-        local ok, err = pcall(rh.saveHighlight, rh, false)
-        if not ok then
-            logger.warn("Pencil: saveHighlight failed:", tostring(err))
-        end
-    end
-
-    -- Stop the long-hold timer onHoldPan starts; we don't show its menu.
-    if rh and rh._resetHoldTimer then
-        pcall(rh._resetHoldTimer, rh, true)
-    end
-    if rh and rh.clear then
-        pcall(rh.clear, rh)
-    end
-
     self.highlighting = false
     self.pen_down = false
+    self.side_button_down = false  -- we don't see its release under the menu this opens
+    -- No hold_pos: nothing was selected, e.g. on an image or with long-press off.
+    if self.ui.highlight.hold_pos and not self:isOverlayActive() then
+        self.ui.highlight:onHoldRelease(nil, { pos = Geom:new{ x = self.pen_x, y = self.pen_y, w = 0, h = 0 } })
+    end
 end
 
 -- Find the index in self.ui.annotation.annotations of a saved text highlight
@@ -1342,7 +1227,7 @@ function Pencil:addToMainMenu(menu_items)
                     },
                     {
                         text = _("Text highlight (side button)"),
-                        help_text = _("When enabled, holding the stylus side button during a pen drag creates a native KOReader text highlight on the underlying words, like a long-press \xe2\x86\x92 Highlight. Off by default because this is a new integration and has edge cases. Requires a stylus that sends BTN_STYLUS2."),
+                        help_text = _("When enabled, holding the stylus side button during a pen drag selects the underlying words, like a long-press with a finger: lifting the pen does what KOReader's long-press settings say, and holding it still first opens the full menu. Off by default because this is a new integration and has edge cases. Requires a stylus that sends BTN_STYLUS2."),
                         checked_func = function()
                             return self.experimental_text_highlight
                         end,
@@ -1475,7 +1360,7 @@ function Pencil:onStylusButtonPress()
     if not self:isEnabled() or self:isOverlayActive() then return false end
 
     self.side_button_down = true
-    self.side_button_used_for_highlight = false
+    self.side_button_used_for_highlight = self.highlighting  -- the pen's first sample can come before the press
 
     logger.dbg("Pencil: side button pressed")
     return true

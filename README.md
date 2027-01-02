@@ -97,9 +97,9 @@ When enabled, the picker also shows pen width options (3, 5, 7, 9), rendered as 
 
 ### Text highlight (side button)
 
-When enabled, holding the stylus side button while dragging across words creates a KOReader text highlight, like long-pressing and choosing Highlight. When disabled, the side button draws a freehand highlighter stroke instead.
+When enabled, holding the stylus side button while dragging across words selects text, like a long-press with a finger. Lifting the pen does what KOReader's long-press settings say, for example highlight, look up a single word, or open the menu. To get the full menu with any setting, hold the pen still before lifting it. With long-press set to "Do nothing", the side button does nothing either. When disabled, the side button draws a freehand highlighter stroke instead.
 
-In EPUBs, a highlight can cross pages: drag into the bottom-right corner to carry on onto the next page, or into the top-left corner to go back. When you lift the pen, the highlight is saved and you're back on the page you started on. This uses KOReader's "Auto-scroll when selection reaches a corner" setting, which is on by default.
+In EPUBs, a selection can cross pages: drag into the bottom-right corner to carry on onto the next page, or into the top-left corner to go back. Once you've chosen what to do with the text, you're back on the page you started on. This uses KOReader's "Auto-scroll when selection reaches a corner" setting, which is on by default.
 
 **To enable:** Pencil menu > Experimental > Text highlight (side button)
 
