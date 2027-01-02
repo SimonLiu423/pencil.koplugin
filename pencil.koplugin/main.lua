@@ -362,6 +362,12 @@ function Pencil:handleStylusSlot(input, slot)
         if handled then self.owns_contact = true end
     else
         self.owns_contact = false
+        -- A pen's lift can arrive tagged as the eraser, which skips the usual pen-up.
+        if self.pen_down and not self.erasing then
+            self.pen_down = false
+            self:cancelColorPickerTimer()
+            self:endRawStroke()
+        end
     end
     return handled
 end
@@ -568,6 +574,7 @@ function Pencil:routeStylusSlot(input, slot)
             local x, y = self:transformCoordinates(raw_x, raw_y)
             self.pen_x = x
             self.pen_y = y
+            self:addRawPoint(x, y)
             -- Only track picker state and schedule the 10Hz poll when the
             -- hold-pen-still gesture would actually produce something to
             -- show. Skipping these when both experimental pickers are off
@@ -632,6 +639,7 @@ function Pencil:teardownStylusCallback()
 
     self.stylus_callback_registered = false
     self.pen_down = false
+    self.owns_contact = false
     logger.info("Pencil: stylus callback unregistered")
 end
 
@@ -732,24 +740,32 @@ function Pencil:addRawPoint(x, y)
 
     -- Periodic refresh of dirty region only
     local now = time.now()
-    if time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
+    if n == 1 or time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
         self.last_refresh_time = now
-        if self.dirty_region then
-            local r = self.dirty_region
-            -- Clamp to screen bounds
-            local rx = math.max(0, math.floor(r.x))
-            local ry = math.max(0, math.floor(r.y))
-            local rw = math.min(Screen:getWidth() - rx, math.ceil(r.w))
-            local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
-            -- Use UI refresh mode for proper color rendering on color e-ink
-            Screen:refreshUI(rx, ry, rw, rh)
-            self.dirty_region = nil
-        end
+        self:flushRawInk()
+    end
+end
+
+-- Push ink drawn since the last refresh to the panel
+function Pencil:flushRawInk()
+    local r = self.dirty_region
+    if not r or not self.current_stroke then return end
+    self.dirty_region = nil
+    local x, y = math.max(0, r.x), math.max(0, r.y)
+    local w = math.min(Screen:getWidth(), r.x + r.w) - x
+    local h = math.min(Screen:getHeight(), r.y + r.h) - y
+    if w <= 0 or h <= 0 then return end
+    if self.current_stroke.tool == TOOL_PEN and self.current_stroke.color_name == "Black" then
+        Screen:refreshFast(x, y, w, h)
+    else
+        -- Use UI refresh mode for proper color rendering on color e-ink
+        Screen:refreshUI(x, y, w, h)
     end
 end
 
 -- End stroke from raw input
 function Pencil:endRawStroke()
+    self:flushRawInk()
     if self.input_debug_mode then
         self:writeDebugLog(string.format("endRawStroke: current_stroke=%s points=%d",
             tostring(self.current_stroke ~= nil),
@@ -1063,8 +1079,7 @@ function Pencil:loadSettings()
     local settings = G_reader_settings:readSetting("pencil_annotation_settings") or {}
     -- Always start with pencil tool when opening a book
     self.current_tool = TOOL_PEN
-    -- Input debug mode: log all input details
-    self.input_debug_mode = settings.input_debug_mode or false
+    self.input_debug_mode = false
     -- Experimental features
     self.experimental_bookmark_sync = settings.experimental_bookmark_sync or false
     -- Swap eraser and highlighter
@@ -1100,7 +1115,6 @@ end
 -- Save plugin settings
 function Pencil:saveSettings()
     G_reader_settings:saveSetting("pencil_annotation_settings", {
-        input_debug_mode = self.input_debug_mode,
         experimental_bookmark_sync = self.experimental_bookmark_sync,
         experimental_pen_width = self.experimental_pen_width,
         experimental_color_picker = self.experimental_color_picker,
@@ -1367,13 +1381,12 @@ function Pencil:addToMainMenu(menu_items)
             },
             {
                 text = _("Input debug mode"),
-                help_text = _("Enable detailed logging of input events to help diagnose stylus detection issues."),
+                help_text = _("Log input events until this book closes, to help diagnose stylus detection issues. Logging can slow down writing."),
                 checked_func = function()
                     return self.input_debug_mode
                 end,
                 callback = function()
                     self.input_debug_mode = not self.input_debug_mode
-                    self:saveSettings()
                     if self.input_debug_mode then
                         -- Initialize debug logging
                         self:initDebugLog()
@@ -1884,7 +1897,11 @@ function Pencil:scheduleDeferredWork()
     self:cancelPendingSave()
     local action
     action = function()
-        if self.pending_save == action then self.pending_save = nil end
+        if self.owns_contact then
+            UIManager:scheduleIn(self.save_delay_ms / 1000, action)
+            return
+        end
+        self.pending_save = nil
         self:flushDirtyGroups()
         -- New ink's bookmark is only added here, so fold the page corner now
         -- rather than on the next page turn.
@@ -2418,6 +2435,7 @@ function Pencil:showColorPicker(x, y)
     -- The user was holding still to trigger color picker, not intentionally drawing
     if self.current_stroke then
         self.current_stroke = nil
+        self.dirty_region = nil
         -- Repaint to remove the stroke from screen immediately
         self.view:paintTo(Screen.bb, 0, 0)
         self:paintTo(Screen.bb, 0, 0)
@@ -3450,7 +3468,12 @@ function Pencil:scheduleGroupImageCapture(group, delay)
 
     self:cancelGroupImageCapture(group.id)
 
-    local cb = function()
+    local cb
+    cb = function(force)
+        if not force and self.owns_contact then
+            UIManager:scheduleIn(self.save_delay_ms / 1000, cb)
+            return
+        end
         self.pending_image_captures[group.id] = nil
         -- The group might have been deleted by the eraser by now.
         local current = nil
@@ -3491,7 +3514,7 @@ function Pencil:flushPendingCaptures()
     self.pending_image_captures = {}
     for _, cb in pairs(pending) do
         UIManager:unschedule(cb)
-        local ok, err = pcall(cb)
+        local ok, err = pcall(cb, true)
         if not ok then
             logger.warn("Pencil: flushPendingCaptures error:", err)
         end
@@ -4602,7 +4625,7 @@ function Pencil:onCloseDocument()
     self.dirty_groups = nil
 
     -- Save any in-progress stroke
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         logger.info("Pencil: saving in-progress stroke before close")
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
@@ -4686,7 +4709,7 @@ function Pencil:onPageUpdate(pageno)
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
     -- Clear any in-progress stroke when page changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
         -- everything in self.strokes, so drop any queued debounced save first.
         self:cancelPendingSave()
@@ -4711,7 +4734,7 @@ end
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
     -- Clear any in-progress stroke when position changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
+    if self.current_stroke and #self.current_stroke.points >= 1 then
         self:cancelPendingSave()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
