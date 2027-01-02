@@ -1633,6 +1633,7 @@ function Pencil:undoLastStroke()
             end
         end
     elseif last_action.type == "delete" then
+        local unfinished = self.erased_strokes or self.unsettled_strokes
         self:cancelErasedRefresh()
         -- Restore deleted strokes
         for _, stroke in ipairs(last_action.strokes) do
@@ -1643,7 +1644,7 @@ function Pencil:undoLastStroke()
         self:flushDirtyGroups()
         self:refreshDogear()
         self:saveStrokes()
-        UIManager:setDirty(self.ui, "ui")
+        UIManager:setDirty(self.ui, unfinished and "full" or "ui")  -- or earlier erased ink leaves a ghost
     end
 end
 
