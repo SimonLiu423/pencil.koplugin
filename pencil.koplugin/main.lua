@@ -4779,6 +4779,7 @@ end
 function Pencil:onPageUpdate(pageno)
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
+    self:cancelPendingRefresh()
     self:cancelRawInkFlush()
     self.dirty_region = nil
     self._dirty_use_fast = nil
