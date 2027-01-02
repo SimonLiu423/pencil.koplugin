@@ -138,6 +138,33 @@ describe("stylus callback and overlays", function()
         assert.is_false(down(pencil, 300, 50))
     end)
 
+    it("selects text instead of drawing once the pen is held on a word", function()
+        local pencil = makePencil()
+        local calls = {}
+        pencil.hold_to_select = true
+        pencil.ui = { highlight = {
+            view = { highlight = {} },
+            onHold = function(self) self.hold_pos = {} table.insert(calls, "hold") return true end,
+            onHoldPan = function() table.insert(calls, "pan") end,
+            onHoldRelease = function() table.insert(calls, "release") end,
+        } }
+        local on_word = false
+        function pencil:isWordAt() return on_word end
+
+        down(pencil, 100, 100)
+        assert.is_false(pencil:holdText(100, 100))  -- left to the color picker
+        on_word = true
+        assert.is_true(pencil:holdText(100, 100))
+        local points = pencil.points
+        down(pencil, 160, 100)
+        pencil:handleStylusSlot(nil, { id = -1, x = 160, y = 100, tool = TOOL_TYPE_ERASER })
+
+        assert.same({ "hold", "pan", "release" }, calls)
+        assert.equals(points, pencil.points)
+        assert.equals(0, pencil.ended)
+        assert.is_false(pencil.pen_down)
+    end)
+
     it("starts a fresh stroke after the overlay closes", function()
         local pencil = makePencil()
         down(pencil, 100, 100)

@@ -54,6 +54,12 @@ local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while 
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
 local GROUP_SPATIAL_THRESHOLD = 200 -- pixels between bboxes to be grouped
 
+-- A pen tap on a text highlight opens its menu, if enabled. Soon after other ink it's
+-- more likely an i-dot or a period, so it stays ink.
+local TAP_MAX_MS = 300
+local TAP_TOLERANCE_PIXELS = 12
+local TAP_AFTER_INK_MS = 1500
+
 -- Annotation image constants
 local IMAGE_CAPTURE_V_MARGIN_PX = 24     -- vertical padding around bbox before clamping
 local IMAGE_MIN_HEIGHT_PX = 350          -- floor for captured strip height (legibility)
@@ -93,6 +99,7 @@ local Pencil = InputContainer:extend{
     -- Stylus callback for lowest latency (via Input:registerStylusCallback)
     stylus_callback_registered = false,
     pen_down = false,
+    holding_text = false,  -- the pen is selecting text, see holdText
     erasing = false,  -- Track if currently in erase mode (for finger modifier)
     pen_x = 0,
     pen_y = 0,
@@ -388,6 +395,16 @@ function Pencil:routeStylusSlot(input, slot)
     local overlay = self:isOverlayActive()
     if overlay and not self.owns_contact then return false end
 
+    -- Before the tool checks: a lift can come in as the eraser's.
+    if self.holding_text then
+        if slot.id and slot.id >= 0 then
+            self:extendHeldText(self:transformCoordinates(slot.x or self.pen_x, slot.y or self.pen_y))
+        else
+            self:releaseHeldText()
+        end
+        return true
+    end
+
     -- Detect eraser end via slot.tool BEFORE key events arrive
     -- This handles the timing issue where stylus callback fires before key events
     if ((self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_HIGHLIGHTER) or (not self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_ERASER)) and not self.eraser_button_active then
@@ -574,13 +591,14 @@ function Pencil:routeStylusSlot(input, slot)
             -- avoids an UIManager:scheduleIn closure allocation on every
             -- pen-down — real GC pressure on the A53 during multi-second
             -- strokes.
-            if self.experimental_color_picker or self.experimental_pen_width then
+            if self.experimental_color_picker or self.experimental_pen_width or self.hold_to_select then
                 self.color_picker_start_x = x
                 self.color_picker_start_y = y
                 self.color_picker_start_time = time.now()
                 -- Schedule periodic check for color picker trigger
                 self:scheduleColorPickerCheck()
             end
+            self.contact = { x = x, y = y, time = time.now() }
             if self.input_debug_mode then
                 self:writeDebugLog("=== PEN DOWN ===")
             end
@@ -599,6 +617,9 @@ function Pencil:routeStylusSlot(input, slot)
                         self:resetColorPickerTracking()
                     end
                 end
+                if self.contact and math.max(math.abs(x - self.contact.x), math.abs(y - self.contact.y)) > TAP_TOLERANCE_PIXELS then
+                    self.contact.moved = true
+                end
                 if not overlay then
                     self:addRawPoint(x, y)
                 end
@@ -611,7 +632,12 @@ function Pencil:routeStylusSlot(input, slot)
         if self.pen_down and not self.erasing then
             self.pen_down = false
             self:cancelColorPickerTimer()
-            self:endRawStroke()
+            if not overlay and self:openTappedHighlight() then
+                self.current_stroke = nil
+                UIManager:setDirty(self.ui.dialog or self.ui, "ui")  -- take the dot off the page
+            else
+                self:endRawStroke()
+            end
             if self.input_debug_mode then
                 self:writeDebugLog("=== PEN UP ===")
             end
@@ -630,6 +656,7 @@ function Pencil:teardownStylusCallback()
         Input:unregisterStylusCallback()
     end
 
+    self:dropHeldText()
     self.stylus_callback_registered = false
     self.pen_down = false
     logger.info("Pencil: stylus callback unregistered")
@@ -748,6 +775,71 @@ function Pencil:addRawPoint(x, y)
     end
 end
 
+-- Open KOReader's menu for the text highlight the pen just tapped, if any
+function Pencil:openTappedHighlight()
+    local contact = self.contact
+    self.contact = nil
+    if not self.tap_highlight or not contact or contact.moved or self.current_tool ~= TOOL_PEN or self.side_button_down then return false end
+    if not self.ui.highlight or self.ui.highlight.hold_pos then return false end
+    if time.to_ms(time.now() - contact.time) > TAP_MAX_MS then return false end
+    if self.last_ink_time and time.to_ms(contact.time - self.last_ink_time) < TAP_AFTER_INK_MS then return false end
+    return self.ui.highlight:onTap(nil, { pos = Geom:new{ x = contact.x, y = contact.y, w = 0, h = 0 } }) == true
+end
+
+-- Select the word the pen is held on, as KOReader does for a finger. Returns
+-- false when there's no word there.
+function Pencil:holdText(x, y)
+    local highlight = self.ui.highlight
+    if not self.hold_to_select or self.current_tool ~= TOOL_PEN or self.side_button_down
+            or not highlight or highlight.view.highlight.disabled then
+        return false
+    end
+    if not self:isWordAt(x, y) then return false end
+    if not highlight:onHold(nil, { pos = Geom:new{ x = x, y = y, w = 0, h = 0 } }) then return false end
+    self.holding_text = highlight.hold_pos ~= nil  -- nil if it opened an image instead
+    self.contact = nil
+    self.current_stroke = nil
+    UIManager:setDirty(self.ui.dialog or self.ui, "ui")  -- take the dot off the page
+    return true
+end
+
+-- KOReader picks the nearest word, even from a margin or a blank line.
+function Pencil:isWordAt(x, y)
+    local pos = self.ui.view:screenToPageTransform({ x = x, y = y })
+    if not pos then return false end
+    local ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, pos, true)  -- true: EPUBs would show it as selected
+    local box = ok and word and word.sbox
+    if not box then return false end
+    if self.ui.paging then box = self.ui.view:pageToScreenTransform(pos.page, box) end
+    return box ~= nil and x >= box.x and x < box.x + box.w and y >= box.y and y < box.y + box.h
+end
+
+function Pencil:extendHeldText(x, y)
+    if x == self.pen_x and y == self.pen_y then return end
+    self.pen_x, self.pen_y = x, y
+    self.extending_text = true  -- KOReader may turn the page itself, in a corner
+    self.ui.highlight:onHoldPan(nil, { pos = Geom:new{ x = x, y = y, w = 0, h = 0 } })
+    self.extending_text = false
+end
+
+function Pencil:releaseHeldText()
+    self.holding_text = false
+    self.pen_down = false
+    self.side_button_down = false  -- its release may go to the menu
+    -- As after a long final hold: always the full menu, whatever long-press is set to do.
+    self.ui.highlight.long_hold_reached = true
+    self.ui.highlight:onHoldRelease()
+end
+
+-- The page changed, or the lift will never arrive
+function Pencil:dropHeldText()
+    self:cancelColorPickerTimer()
+    if not self.holding_text or self.extending_text then return end
+    self.holding_text = false
+    self.ui.highlight:_resetHoldTimer(true)
+    self.ui.highlight:clear()
+end
+
 -- End stroke from raw input
 function Pencil:endRawStroke()
     if self.input_debug_mode then
@@ -757,6 +849,7 @@ function Pencil:endRawStroke()
     end
     if self.current_stroke and #self.current_stroke.points >= 1 then
         self.current_stroke._hl_cover = nil  -- only needed while drawing
+        self.last_ink_time = time.now()
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
         table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
@@ -1072,6 +1165,8 @@ function Pencil:loadSettings()
     self.experimental_pen_width = settings.experimental_pen_width or false
     self.experimental_color_picker = settings.experimental_color_picker or false
     self.experimental_text_highlight = settings.experimental_text_highlight or false
+    self.tap_highlight = settings.tap_highlight ~= false
+    self.hold_to_select = settings.hold_to_select ~= false
     -- Load pen color by name and look up the actual color value
     local color_name = settings.pen_color_name
     if color_name then
@@ -1105,6 +1200,8 @@ function Pencil:saveSettings()
         experimental_pen_width = self.experimental_pen_width,
         experimental_color_picker = self.experimental_color_picker,
         experimental_text_highlight = self.experimental_text_highlight,
+        tap_highlight = self.tap_highlight,
+        hold_to_select = self.hold_to_select,
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
         swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
@@ -1187,6 +1284,28 @@ function Pencil:addToMainMenu(menu_items)
                     self:saveSettings()
                 end,
                 separator = true,
+            },
+            {
+                text = _("Tap highlights with the pen"),
+                help_text = _("When enabled, tapping a text highlight with the pen opens its menu, like tapping it with a finger. Taps within 1.5 seconds of writing still draw a dot."),
+                checked_func = function()
+                    return self.tap_highlight
+                end,
+                callback = function()
+                    self.tap_highlight = not self.tap_highlight
+                    self:saveSettings()
+                end,
+            },
+            {
+                text = _("Select text by holding the pen"),
+                help_text = _("When enabled, holding the pen still on a word selects it, like a long-press with a finger. Drag to select more, then lift to open the menu with dictionary, highlight and other options. Away from text, holding the pen still opens the color and width picker if that's enabled."),
+                checked_func = function()
+                    return self.hold_to_select
+                end,
+                callback = function()
+                    self.hold_to_select = not self.hold_to_select
+                    self:saveSettings()
+                end,
             },
             {
                 text = _("Tool"),
@@ -1974,17 +2093,19 @@ end
 
 -- Check if color picker should be shown (called periodically while pen is down)
 function Pencil:checkColorPickerTrigger()
-    -- Gated behind the two experimental flags. At least one must be on for
-    -- the hold-pen-still gesture to produce anything; otherwise the pen
-    -- stays on its last-saved color/width.
-    if not (self.experimental_color_picker or self.experimental_pen_width) then return end
+    -- Without one of these, holding the pen still does nothing.
+    if not (self.experimental_color_picker or self.experimental_pen_width or self.hold_to_select) then return end
     if not self.color_picker_start_time then return end
-    if self.color_picker_showing then return end
+    if not self.owns_contact then return self:cancelColorPickerTimer() end  -- lifted as the eraser
+    if self.color_picker_showing or self:isOverlayActive() then return end
 
     local elapsed_ms = time.to_ms(time.now() - self.color_picker_start_time)
     if elapsed_ms >= COLOR_PICKER_DELAY_MS then
-        -- Time elapsed without moving too far - show color picker
-        self:showColorPicker(self.pen_x, self.pen_y)
+        -- Time elapsed without moving too far
+        if not self:holdText(self.pen_x, self.pen_y)
+                and (self.experimental_color_picker or self.experimental_pen_width) then
+            self:showColorPicker(self.pen_x, self.pen_y)
+        end
         self:resetColorPickerTracking()
     end
 end
@@ -4631,6 +4752,8 @@ function Pencil:onCloseDocument()
 end
 
 function Pencil:onSuspend()
+    self:dropHeldText()
+    self.pen_down = false
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
     -- across a device sleep. The debounced save only runs once writing
     -- pauses, so ink from the last moments before sleep may not be on disk.
@@ -4682,6 +4805,7 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    self:dropHeldText()
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
     self.pending_refresh_bbox = nil
@@ -4708,8 +4832,14 @@ function Pencil:onPageUpdate(pageno)
     self:backfillMissingImages()
 end
 
+-- Scrolling in scroll mode sends only this, no page update
+function Pencil:onPosUpdate()
+    self:dropHeldText()
+end
+
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self:dropHeldText()
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
