@@ -1905,11 +1905,13 @@ end
 -- Run any pending deferred work immediately. Called before close, page change,
 -- or any path that must persist state synchronously.
 function Pencil:flushDeferredWork()
-    if not self.pending_save and not (self.dirty_groups and next(self.dirty_groups)) then
+    if not self.pending_save and not self.image_data_dirty
+            and not (self.dirty_groups and next(self.dirty_groups)) then
         return
     end
     self:cancelPendingSave()
     self:flushDirtyGroups()
+    self.image_data_dirty = false
     self:saveStrokes()
 end
 
@@ -3058,14 +3060,23 @@ function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
         if not skip_bookmark then
             self:markGroupDirty(best_group)
             -- A merged stroke invalidates the previously captured image (bbox
-            -- grew); re-schedule the deferred capture.
+            -- grew); re-schedule the deferred capture only if on current page.
             self:removeGroupImage(best_group)
-            self:scheduleGroupImageCapture(best_group)
+            if stroke.page == self:getCurrentPage() then
+                self:scheduleGroupImageCapture(best_group)
+            end
         end
     else
         -- Create new group
+        local base_id = "pencil_" .. os.date("%Y%m%d%H%M%S") .. "_" .. stroke_idx
+        local id = base_id
+        local suffix = 1
+        while self:_hasGroupId(id) do
+            suffix = suffix + 1
+            id = base_id .. "_" .. suffix
+        end
         local group = {
-            id = "pencil_" .. os.date("%Y%m%d%H%M%S") .. "_" .. stroke_idx,
+            id = id,
             page = stroke.page,
             stroke_indices = { stroke_idx },
             bbox = bbox,
@@ -3082,7 +3093,8 @@ function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
         -- process strokes from every page; for off-current-page strokes
         -- we skip the xpointer and let getGroupCurrentPage fall back to
         -- the saved group.page number. Backfill upgrades them later.
-        if stroke.page == self:getCurrentPage() then
+        local on_current_page = stroke.page == self:getCurrentPage()
+        if on_current_page then
             local annot_xp = self:getXPointerAtBboxCenter(bbox)
             if annot_xp then
                 group.xpointer = annot_xp
@@ -3092,8 +3104,119 @@ function Pencil:assignStrokeToGroup(stroke_idx, skip_bookmark)
         table.insert(self.annotation_groups, group)
         if not skip_bookmark then
             self:markGroupDirty(group)
-            self:scheduleGroupImageCapture(group)
+            if on_current_page then
+                self:scheduleGroupImageCapture(group)
+            end
         end
+    end
+end
+
+function Pencil:_hasGroupId(id)
+    if self._reserved_group_ids and self._reserved_group_ids[id] then
+        return true
+    end
+    for _, g in ipairs(self.annotation_groups) do
+        if g.id == id then return true end
+    end
+    return false
+end
+
+-- Count elements in ascending array `sorted` strictly less than `x`.
+local function countLess(sorted, x)
+    local lo, hi = 1, #sorted
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        if sorted[mid] < x then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return lo - 1
+end
+
+-- Update annotation groups after removing strokes on a single page.
+-- Keeps groups on other pages intact (preserving their IDs, bookmarks and
+-- preview images) and only remaps their stroke_indices, then re-groups the
+-- remaining strokes on `page` against only that page's groups.
+function Pencil:updateGroupsAfterRemoval(page, removed_indices)
+    if not removed_indices or #removed_indices == 0 then return end
+    local removed_asc = {}
+    for i = 1, #removed_indices do
+        removed_asc[i] = removed_indices[i]
+    end
+    table.sort(removed_asc)
+
+    local had_image = false
+    local kept, swapped = nil, false
+    local ok, err = pcall(function()
+        kept = {}
+        local reserved_ids = {}
+        for _, group in ipairs(self.annotation_groups) do
+            if group.page == page then
+                self:removeGroupBookmark(group)
+                self:cancelGroupImageCapture(group.id)
+                if self.dirty_groups then
+                    self.dirty_groups[group.id] = nil
+                end
+                if group.image_path then
+                    had_image = true
+                end
+            else
+                local idxs = group.stroke_indices
+                if idxs then
+                    for j = 1, #idxs do
+                        idxs[j] = idxs[j] - countLess(removed_asc, idxs[j])
+                    end
+                end
+                kept[#kept + 1] = group
+                if group.id then
+                    reserved_ids[group.id] = true
+                end
+            end
+        end
+
+        -- Regroup surviving strokes on `page` in isolation so assignStrokeToGroup
+        -- does not scan other pages' groups on every surviving stroke.
+        self.annotation_groups = {}
+        swapped = true
+        self._reserved_group_ids = reserved_ids
+        local page_indices = self.page_strokes[page]
+        if page_indices and #page_indices > 0 then
+            local sorted = {}
+            for _, idx in ipairs(page_indices) do
+                local stroke = self.strokes[idx]
+                if stroke then
+                    sorted[#sorted + 1] = { idx = idx, dt = stroke.datetime or 0 }
+                end
+            end
+            table.sort(sorted, function(a, b) return a.dt < b.dt end)
+            for _, entry in ipairs(sorted) do
+                self:assignStrokeToGroup(entry.idx)
+            end
+        end
+        self._reserved_group_ids = nil
+
+        for _, g in ipairs(self.annotation_groups) do
+            kept[#kept + 1] = g
+        end
+        self.annotation_groups = kept
+        swapped = false
+    end)
+    self._reserved_group_ids = nil
+    if not ok then
+        if swapped and kept then
+            for _, g in ipairs(self.annotation_groups) do
+                kept[#kept + 1] = g
+            end
+            self.annotation_groups = kept
+        end
+        logger.warn("Pencil: updateGroupsAfterRemoval failed:", err)
+        self:rebuildAnnotationGroups()
+        return
+    end
+    if had_image then
+        self:purgeOrphanImages()
     end
 end
 
@@ -3462,9 +3585,9 @@ function Pencil:scheduleGroupImageCapture(group, delay)
         if not ok then
             logger.warn("Pencil: captureGroupImage error:", err)
         end
-        if self.image_data_dirty then
+        if self.image_data_dirty and not self._flushing_captures then
             self.image_data_dirty = false
-            self:saveStrokes()
+            self:scheduleDeferredWork()
         end
     end
 
@@ -3484,11 +3607,13 @@ function Pencil:cancelGroupImageCapture(group_id)
 end
 
 -- Run all pending captures synchronously and clear the queue. Called on
--- document close / suspend so we don't lose freshly drawn annotations.
+-- document close / suspend before saving so new image metadata lands on disk
+-- in a single save.
 function Pencil:flushPendingCaptures()
     if not self.pending_image_captures then return end
     local pending = self.pending_image_captures
     self.pending_image_captures = {}
+    self._flushing_captures = true
     for _, cb in pairs(pending) do
         UIManager:unschedule(cb)
         local ok, err = pcall(cb)
@@ -3496,6 +3621,7 @@ function Pencil:flushPendingCaptures()
             logger.warn("Pencil: flushPendingCaptures error:", err)
         end
     end
+    self._flushing_captures = false
 end
 
 function Pencil:removeGroupImage(group)
@@ -3844,7 +3970,7 @@ function Pencil:clearPageStrokes()
     end
 
     self:rebuildPageIndex()
-    self:rebuildAnnotationGroups()
+    self:updateGroupsAfterRemoval(page, sorted_indices)
     self:flushDirtyGroups()
     self:refreshDogear()
     self:saveStrokes()
@@ -4044,7 +4170,7 @@ function Pencil:eraseAtPoint(x, y, page)
             table.remove(self.strokes, idx)
         end
         self:rebuildPageIndex()
-        self:rebuildAnnotationGroups()
+        self:updateGroupsAfterRemoval(page, indices_to_remove)
         if self.input_debug_mode then
             self:writeDebugLog(string.format("ERASE: deleted %d strokes", #deleted))
         end
@@ -4124,54 +4250,63 @@ function Pencil:paintTo(bb, x, y)
     local groups_on_page = 0
     local groups_with_image = 0
     local has_native_annotation = false
+    local has_stale_candidates = false
     for _, group in ipairs(self.annotation_groups) do
-        local gpage = self:getGroupCurrentPage(group)
-        if gpage == page then
-            groups_on_page = groups_on_page + 1
-            if group.image_path then
-                groups_with_image = groups_with_image + 1
-            end
-            if group.image_rotation == nil
-                    or group.image_rotation == current_rot then
-                -- Renders natively (same rotation as capture, or legacy group
-                -- without rotation info — render strokes as-is).
-                has_native_annotation = true
-            elseif group.image_path then
-                stale_groups = stale_groups or {}
-                stale_groups[#stale_groups + 1] = group
-                stale_indices = stale_indices or {}
-                for _, idx in ipairs(group.stroke_indices or {}) do
-                    stale_indices[idx] = true
+        if group.image_rotation ~= nil and group.image_rotation ~= current_rot and group.image_path then
+            has_stale_candidates = true
+            break
+        end
+    end
+    if has_stale_candidates then
+        for _, group in ipairs(self.annotation_groups) do
+            local gpage = self:getGroupCurrentPage(group)
+            if gpage == page then
+                groups_on_page = groups_on_page + 1
+                if group.image_path then
+                    groups_with_image = groups_with_image + 1
+                end
+                if group.image_rotation == nil
+                        or group.image_rotation == current_rot then
+                    -- Renders natively (same rotation as capture, or legacy group
+                    -- without rotation info — render strokes as-is).
+                    has_native_annotation = true
+                elseif group.image_path then
+                    stale_groups = stale_groups or {}
+                    stale_groups[#stale_groups + 1] = group
+                    stale_indices = stale_indices or {}
+                    for _, idx in ipairs(group.stroke_indices or {}) do
+                        stale_indices[idx] = true
+                    end
                 end
             end
         end
-    end
-    if has_native_annotation then
-        -- Drop badges entirely; native-rotation strokes will render below.
-        stale_groups = nil
-        stale_indices = nil
-    end
-    local stale_count = stale_groups and #stale_groups or 0
-    if not self._last_paint_log
-            or self._last_paint_log.page ~= page
-            or self._last_paint_log.rot ~= current_rot
-            or self._last_paint_log.on_page ~= groups_on_page
-            or self._last_paint_log.with_image ~= groups_with_image
-            or self._last_paint_log.stale ~= stale_count
-            or self._last_paint_log.native ~= has_native_annotation then
-        logger.info("Pencil: paintTo page=", page, " rot=", current_rot,
-            " groups_on_page=", groups_on_page,
-            " with_image=", groups_with_image,
-            " native=", tostring(has_native_annotation),
-            " badges=", stale_count)
-        self._last_paint_log = {
-            page = page,
-            rot = current_rot,
-            on_page = groups_on_page,
-            with_image = groups_with_image,
-            stale = stale_count,
-            native = has_native_annotation,
-        }
+        if has_native_annotation then
+            -- Drop badges entirely; native-rotation strokes will render below.
+            stale_groups = nil
+            stale_indices = nil
+        end
+        local stale_count = stale_groups and #stale_groups or 0
+        if not self._last_paint_log
+                or self._last_paint_log.page ~= page
+                or self._last_paint_log.rot ~= current_rot
+                or self._last_paint_log.on_page ~= groups_on_page
+                or self._last_paint_log.with_image ~= groups_with_image
+                or self._last_paint_log.stale ~= stale_count
+                or self._last_paint_log.native ~= has_native_annotation then
+            logger.info("Pencil: paintTo page=", page, " rot=", current_rot,
+                " groups_on_page=", groups_on_page,
+                " with_image=", groups_with_image,
+                " native=", tostring(has_native_annotation),
+                " badges=", stale_count)
+            self._last_paint_log = {
+                page = page,
+                rot = current_rot,
+                on_page = groups_on_page,
+                with_image = groups_with_image,
+                stale = stale_count,
+                native = has_native_annotation,
+            }
+        end
     end
 
     -- Render saved strokes for current page (skipping stale ones).
@@ -4621,6 +4756,7 @@ function Pencil:onCloseDocument()
 
     -- Always save strokes on close (even if empty, to clear any previous data)
     logger.info("Pencil: saving strokes on document close")
+    self.image_data_dirty = false
     self:saveStrokes()
 
     -- Clear state
@@ -4632,10 +4768,10 @@ end
 
 function Pencil:onSuspend()
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
-    -- across a device sleep. The debounced save only runs once writing
-    -- pauses, so ink from the last moments before sleep may not be on disk.
-    self:flushDeferredWork()
+    -- across a device sleep. Drain pending captures before flushDeferredWork
+    -- so both ink and newly captured image metadata persist in a single save.
     self:flushPendingCaptures()
+    self:flushDeferredWork()
 end
 
 -- Handle reader ready (document fully loaded)

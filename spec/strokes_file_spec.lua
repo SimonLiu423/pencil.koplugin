@@ -135,14 +135,24 @@ describe("pencil_strokes.lua versions", function()
 end)
 
 describe("onSuspend", function()
-    it("saves pending ink before the device sleeps", function()
+    it("drains pending captures then flushes ink and image metadata in one save", function()
         local calls = {}
-        local pencil = setmetatable({}, { __index = Pencil })
-        function pencil:flushDeferredWork() table.insert(calls, "save") end
-        function pencil:flushPendingCaptures() table.insert(calls, "captures") end
+        local pencil = setmetatable({
+            annotation_groups = { { id = "g1", page = 1 } },
+            pending_image_captures = {},
+            pending_save = function() end,
+        }, { __index = Pencil })
+        function pencil:captureGroupImage(g)
+            table.insert(calls, "capture:" .. g.id)
+            self.image_data_dirty = true
+            return true
+        end
+        function pencil:saveStrokes() table.insert(calls, "save") end
+        pencil:scheduleGroupImageCapture(pencil.annotation_groups[1], 4)
 
         pencil:onSuspend()
 
-        assert.same({ "save", "captures" }, calls)
+        assert.same({ "capture:g1", "save" }, calls)
+        assert.is_false(pencil.image_data_dirty)
     end)
 end)
