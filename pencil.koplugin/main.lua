@@ -4832,6 +4832,11 @@ function Pencil:onPageUpdate(pageno)
     self:backfillMissingImages()
 end
 
+-- Scrolling in scroll mode sends only this, no page update
+function Pencil:onPosUpdate()
+    self:dropHeldText()
+end
+
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
     self:dropHeldText()
