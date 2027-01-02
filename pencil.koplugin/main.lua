@@ -819,7 +819,7 @@ function Pencil:finishTextHighlight()
     self.side_button_down = false  -- we don't see its release under the menu this opens
     -- No hold_pos: nothing was selected, e.g. on an image or with long-press off.
     if self.ui.highlight.hold_pos and not self:isOverlayActive() then
-        self.ui.highlight:onHoldRelease()
+        self.ui.highlight:onHoldRelease(nil, { pos = Geom:new{ x = self.pen_x, y = self.pen_y, w = 0, h = 0 } })
     end
 end
 
