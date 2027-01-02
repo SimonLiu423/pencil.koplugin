@@ -502,4 +502,57 @@ describe("Geometry", function()
         end)
     end)
 
+    describe("serializeStrokesFile", function()
+        it("round-trips strokes and annotation groups with special strings and booleans", function()
+            local strokes = {
+                {
+                    page = 1, tool = "pen", width = 3, alpha = 255,
+                    datetime = 1700000001, color_name = "Red",
+                    points = { { x = 10, y = 20 }, { x = 30, y = 40 } },
+                },
+                {
+                    page = "/body/DocFragment[1]/p[2]/text().0", tool = "highlighter",
+                    width = 20, alpha = 128, datetime = 1700000002,
+                    points = { { x = 50, y = 60 } },
+                },
+            }
+            local groups = {
+                {
+                    id = "pencil_1", page = 1, stroke_indices = { 1, 2 },
+                    bbox = { x0 = 10, y0 = 20, x1 = 50, y1 = 60 },
+                    xpointer = '/body/p["quote"]\nline2', xpointer_v2 = true,
+                    image_rotation = 0, ["end"] = false,
+                },
+            }
+            local lua_src = Geometry.serializeStrokesFile(4, strokes, groups)
+            local loaded = assert(loadstring(lua_src))()
+            assert.are.equal(4, loaded.version)
+            assert.are.equal(2, #loaded.strokes)
+            assert.are.equal("10 20 30 40", loaded.strokes[1].p)
+            assert.are.equal("Red", loaded.strokes[1].color_name)
+            assert.are.equal("/body/DocFragment[1]/p[2]/text().0", loaded.strokes[2].page)
+            assert.are.same(groups, loaded.annotation_groups)
+        end)
+
+        it("reuses cached stroke serialization and drops the redundant packed string", function()
+            local s = { page = 1, tool = "pen", points = { { x = 1, y = 2 } }, _packed_p = "1 2" }
+            local first = Geometry.serializeStroke(s)
+            assert.is_not_nil(s._serialized)
+            assert.is_nil(s._packed_p)
+            assert.are.equal(first, Geometry.serializeStroke(s))
+        end)
+
+        it("handles cycles and non-finite numbers without erroring", function()
+            local cyclic = { a = 1, b = math.huge, c = -math.huge, d = 0 / 0 }
+            cyclic.self = cyclic
+            local lua_src = Geometry.serializeStrokesFile(4, {}, { cyclic })
+            local loaded = assert(loadstring(lua_src))()
+            assert.are.equal(1, loaded.annotation_groups[1].a)
+            assert.are.equal(math.huge, loaded.annotation_groups[1].b)
+            assert.are.equal(-math.huge, loaded.annotation_groups[1].c)
+            assert.is_true(loaded.annotation_groups[1].d ~= loaded.annotation_groups[1].d)
+            assert.is_nil(loaded.annotation_groups[1].self)
+        end)
+    end)
+
 end)

@@ -4471,21 +4471,6 @@ function Pencil:loadStrokes()
     end
 end
 
--- Convert stroke for saving (remove non-serializable values)
-function Pencil:strokeToSaveable(stroke)
-    return {
-        page = stroke.page,
-        tool = stroke.tool,
-        width = stroke.width,
-        alpha = stroke.alpha,
-        datetime = stroke.datetime,
-        -- v4: points packed as a single "x y x y ..." string instead of an
-        -- array of {x=,y=} tables, so the serializer doesn't walk every point.
-        p = PencilGeometry.packPoints(stroke.points),
-        color_name = stroke.color_name,  -- Save color name for persistence
-    }
-end
-
 -- Convert saved stroke back to usable format
 function Pencil:strokeFromSaved(saved)
     local tool = saved.tool or TOOL_PEN
@@ -4505,9 +4490,10 @@ function Pencil:strokeFromSaved(saved)
     -- Points: v4 stores a packed "x y ..." string in `p`; v3 and earlier store
     -- an array of {x=,y=} tables in `points`. Reconstruct the in-memory
     -- {x=,y=} array either way.
-    local points
+    local points, packed_p
     if saved.p ~= nil then
         points = PencilGeometry.unpackPoints(saved.p)
+        packed_p = saved.p
     else
         points = saved.points or {}
     end
@@ -4521,6 +4507,7 @@ function Pencil:strokeFromSaved(saved)
         alpha = saved.alpha or tool_settings.alpha,
         datetime = saved.datetime,
         points = points,
+        _packed_p = packed_p,
     }
 end
 
@@ -4564,25 +4551,15 @@ function Pencil:saveStrokes()
         end
     end
 
-    -- Convert strokes to saveable format (remove non-serializable values)
-    local saveable_strokes = {}
-    for i, stroke in ipairs(self.strokes) do
-        saveable_strokes[i] = self:strokeToSaveable(stroke)
-    end
-
     -- Serialize and write. Version 4 packs each stroke's points into a single
-    -- "x y x y ..." string (field `p`) instead of an array of {x=,y=} tables,
-    -- cutting serialize time + file size on heavily-annotated documents. v3 and
-    -- earlier (points array) still load via strokeFromSaved's fallback.
-    local data = {
-        version = STROKES_FILE_VERSION,
-        strokes = saveable_strokes,
-        annotation_groups = self.annotation_groups,
-    }
-
+    -- "x y x y ..." string (field `p`) and caches each immutable stroke's
+    -- compact Lua representation so repeated saves avoid re-packing and
+    -- pretty-printing every stroke in the book. v3 and earlier still load via
+    -- strokeFromSaved's fallback.
     -- Write a new file and swap it in, so a crash, a full disk or a dead battery
     -- halfway never costs the ink that was already saved.
-    local content = "return " .. require("dump")(data)
+    local content = PencilGeometry.serializeStrokesFile(
+        STROKES_FILE_VERSION, self.strokes, self.annotation_groups)
     local new_path = filepath .. ".new"
     local f, err = io.open(new_path, "w")
     local ok = f ~= nil
