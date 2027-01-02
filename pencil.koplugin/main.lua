@@ -1633,6 +1633,7 @@ function Pencil:undoLastStroke()
             end
         end
     elseif last_action.type == "delete" then
+        self:cancelErasedRefresh()
         -- Restore deleted strokes
         for _, stroke in ipairs(last_action.strokes) do
             table.insert(self.strokes, stroke)
@@ -3982,9 +3983,8 @@ function Pencil:refreshErased()
         UIManager:setDirty(self.ui.dialog or self.ui, "full")
         return
     end
-    -- The refresh due after writing would interrupt this one and leave a ghost.
-    self:cancelPendingRefresh()
-    self.pending_refresh_bbox = nil
+    -- The refresh due after writing would interrupt this one and leave a ghost, so it waits.
+    if self.pending_refresh then self:scheduleDelayedRefresh() end
     self.view:paintTo(Screen.bb, 0, 0)  -- also paints our strokes
     local x, y, w, h = self:erasedStrokesRefreshRect(deleted)
     if not x then
@@ -4781,6 +4781,7 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self:cancelErasedRefresh()
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
