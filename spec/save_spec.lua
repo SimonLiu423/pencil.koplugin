@@ -98,8 +98,10 @@ describe("saveStrokes", function()
 
         makePencil(sidecar, {}):saveStrokes()
 
-        local after = io.open(sidecar .. "/pencil_strokes.lua"):read("*a")
-        assert.equals("return {}", after)
+        local after = assert(dofile(sidecar .. "/pencil_strokes.lua"))
+        assert.equals(4, after.version)
+        assert.same({}, after.strokes)
+        assert.same({}, after.annotation_groups)
     end)
 
     it("keeps the ink already on disk when saving fails halfway", function()
@@ -110,11 +112,20 @@ describe("saveStrokes", function()
         f:write("return { strokes = { {} } }")
         f:close()
 
-        local dump = package.loaded["dump"]
-        package.loaded["dump"] = function() error("out of memory") end
-        pcall(function() makePencil(sidecar, INK):saveStrokes() end)
-        package.loaded["dump"] = dump
+        local orig_open = io.open
+        io.open = function(p, mode)
+            local fh, err = orig_open(p, mode)
+            if not fh or mode ~= "w" then return fh, err end
+            return {
+                write = function(_, data) return fh:write(data) end,
+                flush = function() return nil, "No space left on device" end,
+                close = function() return fh:close() end,
+            }
+        end
+        makePencil(sidecar, INK):saveStrokes()
+        io.open = orig_open
 
         assert.equals("return { strokes = { {} } }", io.open(path):read("*a"))
+        assert.is_nil(lfs.attributes(path .. ".new", "mode"))
     end)
 end)

@@ -363,4 +363,122 @@ function Geometry.rowsToRects(rows)
     return rects
 end
 
+-- Compact valid-Lua serializer for v4 pencil_strokes.lua files.
+-- Avoids generic pretty-printing overhead (indentation, per-table history
+-- copies, repeated point packing) while producing an identical Lua table
+-- when loaded via dofile().
+local LUA_KEYWORDS = {
+    ["and"] = true, ["break"] = true, ["do"] = true, ["else"] = true,
+    ["elseif"] = true, ["end"] = true, ["false"] = true, ["for"] = true,
+    ["function"] = true, ["if"] = true, ["in"] = true, ["local"] = true,
+    ["nil"] = true, ["not"] = true, ["or"] = true, ["repeat"] = true,
+    ["return"] = true, ["then"] = true, ["true"] = true, ["until"] = true,
+    ["while"] = true,
+}
+
+local function serializeNumber(v)
+    if v ~= v then return "0/0" end
+    if v == math.huge then return "1/0" end
+    if v == -math.huge then return "-1/0" end
+    return tostring(v)
+end
+
+local function serializeValue(val, out, n, seen)
+    local vt = type(val)
+    if vt == "number" then
+        n = n + 1; out[n] = serializeNumber(val)
+    elseif vt == "string" then
+        n = n + 1; out[n] = string.format("%q", val)
+    elseif vt == "boolean" then
+        n = n + 1; out[n] = val and "true" or "false"
+    elseif vt == "table" then
+        if seen[val] then
+            n = n + 1; out[n] = "nil"
+            return n
+        end
+        seen[val] = true
+        n = n + 1; out[n] = "{"
+        local first = true
+        local arr_len = #val
+        for i = 1, arr_len do
+            if not first then n = n + 1; out[n] = "," end
+            first = false
+            n = serializeValue(val[i], out, n, seen)
+        end
+        for k, v in pairs(val) do
+            local is_array_idx = type(k) == "number" and k >= 1 and k <= arr_len and k % 1 == 0
+            if not is_array_idx and v ~= nil then
+                if not first then n = n + 1; out[n] = "," end
+                first = false
+                if type(k) == "string" and k:match("^[%a_][%w_]*$") and not LUA_KEYWORDS[k] then
+                    n = n + 1; out[n] = k .. "="
+                else
+                    n = n + 1; out[n] = "["
+                    n = serializeValue(k, out, n, seen)
+                    n = n + 1; out[n] = "]="
+                end
+                n = serializeValue(v, out, n, seen)
+            end
+        end
+        n = n + 1; out[n] = "}"
+        seen[val] = nil
+    else
+        n = n + 1; out[n] = "nil"
+    end
+    return n
+end
+
+--- Serialize a single stroke table to a compact Lua table literal, caching
+-- both packed points and the serialized string on the immutable stroke.
+-- @param stroke stroke table
+-- @return string compact Lua table literal
+function Geometry.serializeStroke(stroke)
+    if stroke._serialized then
+        return stroke._serialized
+    end
+    local p = stroke._packed_p
+    if not p then
+        p = Geometry.packPoints(stroke.points)
+    end
+    local out, n = { "{" }, 1
+    local function add(name, val)
+        if val == nil then return end
+        if n > 1 then n = n + 1; out[n] = "," end
+        n = n + 1; out[n] = name .. "="
+        n = serializeValue(val, out, n, {})
+    end
+    add("page", stroke.page)
+    add("tool", stroke.tool)
+    add("width", stroke.width)
+    add("alpha", stroke.alpha)
+    add("datetime", stroke.datetime)
+    add("color_name", stroke.color_name)
+    add("p", p)
+    n = n + 1; out[n] = "}"
+    local serialized = table.concat(out)
+    stroke._serialized = serialized
+    stroke._packed_p = nil
+    return serialized
+end
+
+--- Serialize the complete v4 strokes file payload ("return { ... }").
+-- @param version format version integer
+-- @param strokes array of stroke tables
+-- @param annotation_groups array of annotation group tables
+-- @return string valid Lua source
+function Geometry.serializeStrokesFile(version, strokes, annotation_groups)
+    local out = { "return {version=", serializeNumber(version), ",strokes={" }
+    local n = 3
+    if strokes then
+        for i = 1, #strokes do
+            if i > 1 then n = n + 1; out[n] = "," end
+            n = n + 1; out[n] = Geometry.serializeStroke(strokes[i])
+        end
+    end
+    n = n + 1; out[n] = "},annotation_groups="
+    n = serializeValue(annotation_groups or {}, out, n, {})
+    n = n + 1; out[n] = "}"
+    return table.concat(out)
+end
+
 return Geometry
