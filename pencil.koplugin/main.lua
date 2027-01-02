@@ -677,32 +677,6 @@ function Pencil:startRawStroke()
     logger.dbg("Pencil: raw stroke started")
 end
 
--- Darker/saturated pen swatches that stay visible under fast 1-bit DU on color
--- panels; lighter swatches (Yellow, Olive, Cyan, Gray) stay on UI refresh until
--- verified on hardware.
-local FAST_LIVE_COLOR_SWATCHES = {
-    Red = true,
-    Orange = true,
-    Green = true,
-    Blue = true,
-    Purple = true,
-}
-
--- Whether a stroke can use fast 1-bit DU refreshes while live drawing.
--- Black pen always can. On color e-ink, darker saturated swatches also use fast
--- DU live and settle to full shade via scheduleDelayedRefresh's scoped UI
--- refresh. B&W panels, lighter swatches (Yellow, Olive, Cyan, Gray) and
--- Highlighter stay on paced UI refresh.
-function Pencil:_canUseFastLiveRefresh(stroke)
-    if not stroke or stroke.tool ~= TOOL_PEN then return false end
-    local cname = stroke.color_name
-    if not cname or cname == "Black" then return true end
-    if Device.hasColorScreen and Device:hasColorScreen() then
-        return FAST_LIVE_COLOR_SWATCHES[cname] == true
-    end
-    return false
-end
-
 -- Add a point from raw input and draw it
 function Pencil:addRawPoint(x, y)
     if not self.current_stroke then return end
@@ -757,7 +731,8 @@ function Pencil:addRawPoint(x, y)
 
     -- Accumulate dirty region in place for batch refresh
     if dirty_x then
-        local use_fast = self:_canUseFastLiveRefresh(self.current_stroke)
+        local use_fast = self.current_stroke.tool == TOOL_PEN
+            and (not self.current_stroke.color_name or self.current_stroke.color_name == "Black")
         local r = self.dirty_region
         if r then
             local new_x = math.min(r.x, dirty_x)

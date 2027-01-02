@@ -1,5 +1,5 @@
--- Tests for live-ink refresh batching, colored pen fast refresh + delayed UI
--- settle, post-refresh pacing across lifts, and cancelling the hold timer.
+-- Tests for live-ink refresh batching, waveform choice per tool/color,
+-- post-refresh pacing across lifts, and cancelling the hold timer.
 
 package.path = "pencil.koplugin/?.lua;" .. package.path
 
@@ -12,7 +12,6 @@ local function permissive()
 end
 
 local fake_now_ms = 0
-local color_screen = true
 local refreshes = {}
 local scheduled = {}
 local next_ticks = {}
@@ -66,7 +65,7 @@ local function loadPencil()
     package.loaded["gettext"] = setmetatable({}, { __call = function(_, s) return s end })
     package.loaded["device"] = {
         isTouchDevice = function() return true end,
-        hasColorScreen = function() return color_screen end,
+        hasColorScreen = function() return true end,
         screen = {
             getRotationMode = function() return 0 end,
             getWidth = function() return 1264 end,
@@ -118,54 +117,40 @@ end
 describe("live ink refresh pacing and colored strokes", function()
     before_each(function()
         fake_now_ms = 100
-        color_screen = true
         refreshes = {}
         scheduled = {}
         next_ticks = {}
         set_dirty_calls = {}
     end)
 
-    it("uses fast refresh live for saturated colors on color screens and settles with ui", function()
-        local p = makePencil("Red", "pen")
-        p:startRawStroke()
-        p:addRawPoint(100, 100)
-        p:addRawPoint(120, 105)
-        -- Both samples in the same batch coalesce into a single nextTick flush
-        assert.equals(0, #refreshes)
-        assert.equals(1, #next_ticks)
-        table.remove(next_ticks, 1)()
-        assert.equals(1, #refreshes)
-        assert.equals("fast", refreshes[1].mode)
-
-        p:endRawStroke()
-        assert.equals(1, #scheduled)
-        -- Delayed settle fires with "ui" mode for the colored stroke
-        scheduled[1].fn()
-        assert.equals(1, #set_dirty_calls)
-        assert.equals("ui", set_dirty_calls[1].mode)
-    end)
-
-    it("keeps ui refresh on monochrome screens and for light swatches", function()
-        color_screen = false
-        local p_bw = makePencil("Red", "pen")
-        p_bw:startRawStroke()
-        p_bw:addRawPoint(100, 100)
-        table.remove(next_ticks, 1)()
-        assert.equals("ui", refreshes[1].mode)
-
-        color_screen = true
-        for _, swatch in ipairs({ "Yellow", "Olive", "Cyan", "Gray" }) do
+    it("coalesces samples in one batch and keeps colored pen strokes on ui refresh", function()
+        for _, swatch in ipairs({ "Red", "Blue", "Cyan", "Gray" }) do
             refreshes = {}
+            scheduled = {}
+            next_ticks = {}
+            set_dirty_calls = {}
             fake_now_ms = fake_now_ms + 100
-            local p_light = makePencil(swatch, "pen")
-            p_light:startRawStroke()
-            p_light:addRawPoint(100, 100)
+
+            local p = makePencil(swatch, "pen")
+            p:startRawStroke()
+            p:addRawPoint(100, 100)
+            p:addRawPoint(120, 105)
+            -- Both samples in the same batch coalesce into a single nextTick flush
+            assert.equals(0, #refreshes)
+            assert.equals(1, #next_ticks)
             table.remove(next_ticks, 1)()
+            assert.equals(1, #refreshes)
             assert.equals("ui", refreshes[1].mode)
+
+            p:endRawStroke()
+            assert.equals(1, #scheduled)
+            scheduled[1].fn()
+            assert.equals(1, #set_dirty_calls)
+            assert.equals("ui", set_dirty_calls[1].mode)
         end
     end)
 
-    it("keeps fast delayed refresh for black pen strokes and flushes dots after lift", function()
+    it("keeps fast refresh for black pen strokes and flushes dots after lift", function()
         local p = makePencil("Black", "pen")
         p:startRawStroke()
         p:addRawPoint(100, 100)
@@ -182,8 +167,8 @@ describe("live ink refresh pacing and colored strokes", function()
         assert.equals("fast", set_dirty_calls[1].mode)
     end)
 
-    it("paces Gray UI refreshes across move, lift, and a following dot in the same batch", function()
-        local p = makePencil("Gray", "pen")
+    it("paces UI refreshes across move, lift, and a following dot in the same batch", function()
+        local p = makePencil("Blue", "pen")
         p:startRawStroke()
         p:addRawPoint(100, 100)
         -- First flush runs slow 20ms refreshUI; fake_now_ms advances 100 -> 120
