@@ -596,8 +596,8 @@ function Pencil:routeStylusSlot(input, slot)
                     local dx = math.abs(x - self.color_picker_start_x)
                     local dy = math.abs(y - self.color_picker_start_y)
                     if dx > COLOR_PICKER_TOLERANCE_PIXELS or dy > COLOR_PICKER_TOLERANCE_PIXELS then
-                        -- Pen moved too far - reset tracking (no color picker)
-                        self:resetColorPickerTracking()
+                        -- Pen moved too far - cancel the pending timer immediately
+                        self:cancelColorPickerTimer()
                     end
                 end
                 if not overlay then
@@ -631,6 +631,9 @@ function Pencil:teardownStylusCallback()
         Input:unregisterStylusCallback()
     end
 
+    self:cancelRawInkFlush()
+    self.dirty_region = nil
+    self._dirty_use_fast = nil
     self.stylus_callback_registered = false
     self.pen_down = false
     self.owns_contact = false
@@ -657,9 +660,41 @@ function Pencil:startRawStroke()
         alpha = tool_settings.alpha,
         datetime = os.time(),
     }
-    self.last_refresh_time = time.now()
-    self.dirty_region = nil  -- Clear any pending dirty region
+    -- Cache resolved draw color once per stroke (night-mode inversion for non-black/gray pen)
+    local draw_color = tool_settings.color
+    if tool ~= TOOL_HIGHLIGHTER and Screen.night_mode
+            and tool_settings.color_name ~= "Black" and tool_settings.color_name ~= "Gray"
+            and draw_color then
+        draw_color = draw_color:invert()
+    end
+    self._stroke_draw_color = draw_color
     logger.dbg("Pencil: raw stroke started")
+end
+
+-- Darker/saturated pen swatches that stay visible under fast 1-bit DU on color
+-- panels; lighter swatches (Yellow, Olive, Cyan, Gray) stay on UI refresh until
+-- verified on hardware.
+local FAST_LIVE_COLOR_SWATCHES = {
+    Red = true,
+    Orange = true,
+    Green = true,
+    Blue = true,
+    Purple = true,
+}
+
+-- Whether a stroke can use fast 1-bit DU refreshes while live drawing.
+-- Black pen always can. On color e-ink, darker saturated swatches also use fast
+-- DU live and settle to full shade via scheduleDelayedRefresh's scoped UI
+-- refresh. B&W panels, lighter swatches (Yellow, Olive, Cyan, Gray) and
+-- Highlighter stay on paced UI refresh.
+function Pencil:_canUseFastLiveRefresh(stroke)
+    if not stroke or stroke.tool ~= TOOL_PEN then return false end
+    local cname = stroke.color_name
+    if not cname or cname == "Black" then return true end
+    if Device.hasColorScreen and Device:hasColorScreen() then
+        return FAST_LIVE_COLOR_SWATCHES[cname] == true
+    end
+    return false
 end
 
 -- Add a point from raw input and draw it
@@ -672,20 +707,17 @@ function Pencil:addRawPoint(x, y)
     local n = #self.current_stroke.points
 
     local width = self.current_stroke.width
-    local color = self.current_stroke.color
-    local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
-
-    -- Reinvert color in night mode (if it's not black or gray)
-    if Screen.night_mode and self.current_stroke.color_name ~= "Black" and self.current_stroke.color_name ~= "Gray" then
-        color = color:invert()
-    end
-
-    -- Highlighter strokes are blended (see drawHighlighterSegment), which takes
-    -- care of night mode itself, so they use the stroke's own color.
     local is_highlighter = self.current_stroke.tool == TOOL_HIGHLIGHTER
-    if is_highlighter then
+    local color = self._stroke_draw_color
+    if not color then
         color = self.current_stroke.color
+        if not is_highlighter and Screen.night_mode
+                and self.current_stroke.color_name ~= "Black"
+                and self.current_stroke.color_name ~= "Gray" and color then
+            color = color:invert()
+        end
     end
+    local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
 
     -- Draw to framebuffer and track dirty region
     local dirty_x, dirty_y, dirty_w, dirty_h
@@ -717,49 +749,77 @@ function Pencil:addRawPoint(x, y)
         dirty_h = math.abs(p2.y - p1.y) + width + 4
     end
 
-    -- Accumulate dirty region for batch refresh
+    -- Accumulate dirty region in place for batch refresh
     if dirty_x then
-        if self.dirty_region then
-            -- Expand existing dirty region
-            local r = self.dirty_region
+        local use_fast = self:_canUseFastLiveRefresh(self.current_stroke)
+        local r = self.dirty_region
+        if r then
             local new_x = math.min(r.x, dirty_x)
             local new_y = math.min(r.y, dirty_y)
             local new_x2 = math.max(r.x + r.w, dirty_x + dirty_w)
             local new_y2 = math.max(r.y + r.h, dirty_y + dirty_h)
-            self.dirty_region = { x = new_x, y = new_y, w = new_x2 - new_x, h = new_y2 - new_y }
+            r.x, r.y, r.w, r.h = new_x, new_y, new_x2 - new_x, new_y2 - new_y
+            if not use_fast then self._dirty_use_fast = false end
         else
             self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
+            self._dirty_use_fast = use_fast
         end
     end
 
-    -- Periodic refresh of dirty region only
-    local now = time.now()
-    if n == 1 or time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
-        self.last_refresh_time = now
-        self:flushRawInk()
+    -- Coalesce samples in the same input batch and pace refreshes from when
+    -- the last refresh finished, so slow refreshes never spiral back-to-back.
+    self:scheduleRawInkFlush()
+end
+
+function Pencil:cancelRawInkFlush()
+    if self._raw_ink_flush_pending and self._flush_raw_ink_cb then
+        UIManager:unschedule(self._flush_raw_ink_cb)
+    end
+    self._raw_ink_flush_pending = false
+end
+
+function Pencil:scheduleRawInkFlush()
+    if self._raw_ink_flush_pending or not self.dirty_region then return end
+    local cb = self._flush_raw_ink_cb
+    if not cb then
+        cb = function()
+            self._raw_ink_flush_pending = false
+            self:flushRawInk()
+        end
+        self._flush_raw_ink_cb = cb
+    end
+    local elapsed_ms = time.to_ms(time.now() - self.last_refresh_time)
+    self._raw_ink_flush_pending = true
+    if elapsed_ms >= self.refresh_interval_ms then
+        UIManager:nextTick(cb)
+    else
+        UIManager:scheduleIn((self.refresh_interval_ms - elapsed_ms) / 1000, cb)
     end
 end
 
 -- Push ink drawn since the last refresh to the panel
 function Pencil:flushRawInk()
+    self:cancelRawInkFlush()
     local r = self.dirty_region
-    if not r or not self.current_stroke then return end
+    local use_fast = self._dirty_use_fast
+    if not r then return end
     self.dirty_region = nil
+    self._dirty_use_fast = nil
     local x, y = math.max(0, r.x), math.max(0, r.y)
     local w = math.min(Screen:getWidth(), r.x + r.w) - x
     local h = math.min(Screen:getHeight(), r.y + r.h) - y
     if w <= 0 or h <= 0 then return end
-    if self.current_stroke.tool == TOOL_PEN and self.current_stroke.color_name == "Black" then
+    if use_fast then
         Screen:refreshFast(x, y, w, h)
     else
-        -- Use UI refresh mode for proper color rendering on color e-ink
         Screen:refreshUI(x, y, w, h)
     end
+    self.last_refresh_time = time.now()
 end
 
 -- End stroke from raw input
 function Pencil:endRawStroke()
-    self:flushRawInk()
+    self:scheduleRawInkFlush()
     if self.input_debug_mode then
         self:writeDebugLog(string.format("endRawStroke: current_stroke=%s points=%d",
             tostring(self.current_stroke ~= nil),
@@ -1827,6 +1887,9 @@ end
 -- small antialiasing pad. The delayed refresh then only updates this region.
 function Pencil:accumulateRefreshBbox(stroke)
     if not stroke then return end
+    if stroke.tool ~= TOOL_PEN or (stroke.color_name and stroke.color_name ~= "Black") then
+        self.pending_refresh_needs_ui = true
+    end
     local bbox = PencilGeometry.computeStrokeBbox(stroke)
     if not bbox then return end
     local margin = math.floor((stroke.width or 0) / 2) + 4
@@ -1850,8 +1913,10 @@ function Pencil:scheduleDelayedRefresh()
         if self.pending_refresh == action then self.pending_refresh = nil end
         local bbox = self.pending_refresh_bbox
         self.pending_refresh_bbox = nil
+        local mode = self.pending_refresh_needs_ui and "ui" or "fast"
+        self.pending_refresh_needs_ui = false
         if bbox then
-            -- Scope the fast refresh to the region the recent strokes touched,
+            -- Scope the refresh to the region the recent strokes touched,
             -- so only that part of the panel updates. The strokes are already
             -- in the framebuffer; this only pushes them to the e-ink panel.
             bbox = PencilGeometry.bboxClampToScreen(bbox, Screen:getWidth(), Screen:getHeight())
@@ -1859,14 +1924,14 @@ function Pencil:scheduleDelayedRefresh()
             local rh = bbox.y1 - bbox.y0
             if rw > 0 and rh > 0 then
                 local region = Geom:new{ x = bbox.x0, y = bbox.y0, w = rw, h = rh }
-                UIManager:setDirty(self.view, "fast", region)
+                UIManager:setDirty(self.view, mode, region)
             else
-                UIManager:setDirty(self.view, "fast")
+                UIManager:setDirty(self.view, mode)
             end
         else
             -- No tracked region (e.g. refresh scheduled without a finished
-            -- stroke) — fall back to a full-view fast refresh.
-            UIManager:setDirty(self.view, "fast")
+            -- stroke) — fall back to a full-view refresh.
+            UIManager:setDirty(self.view, mode)
         end
         logger.dbg("Pencil: delayed refresh triggered")
     end
@@ -2000,31 +2065,33 @@ function Pencil:checkColorPickerTrigger()
     end
 end
 
--- Schedule periodic check for color picker trigger
+-- Schedule one-shot check for color picker trigger after COLOR_PICKER_DELAY_MS
 function Pencil:scheduleColorPickerCheck()
     if self.color_picker_check_pending then
         UIManager:unschedule(self.color_picker_check_pending)
     end
 
-    local plugin = self
-    -- Check every 100ms for trigger. Store the closure itself, not
-    -- scheduleIn's nil return, so cancelColorPickerTimer can unschedule it
-    -- (see scheduleDeferredWork).
-    local action
-    action = function()
-        if plugin.color_picker_check_pending == action then
-            plugin.color_picker_check_pending = nil
-        end
-        if plugin.pen_down and plugin.color_picker_start_time and not plugin.color_picker_showing then
-            plugin:checkColorPickerTrigger()
-            -- Schedule next check if still waiting
-            if plugin.color_picker_start_time then
-                plugin:scheduleColorPickerCheck()
+    local action = self._color_picker_cb
+    if not action then
+        local plugin = self
+        action = function()
+            if plugin.color_picker_check_pending == action then
+                plugin.color_picker_check_pending = nil
+            end
+            if plugin.pen_down and plugin.color_picker_start_time and not plugin.color_picker_showing then
+                plugin:checkColorPickerTrigger()
+                -- Only reschedule if timer fired slightly early due to clock jitter
+                if plugin.color_picker_start_time then
+                    local remaining_ms = COLOR_PICKER_DELAY_MS - time.to_ms(time.now() - plugin.color_picker_start_time)
+                    plugin.color_picker_check_pending = action
+                    UIManager:scheduleIn(math.max(0.02, remaining_ms / 1000), action)
+                end
             end
         end
+        self._color_picker_cb = action
     end
     self.color_picker_check_pending = action
-    UIManager:scheduleIn(0.1, action)
+    UIManager:scheduleIn(COLOR_PICKER_DELAY_MS / 1000, action)
 end
 
 -- Cancel color picker check
@@ -2428,8 +2495,10 @@ function Pencil:showColorPicker(x, y)
     -- Discard any current stroke that was made while holding still
     -- The user was holding still to trigger color picker, not intentionally drawing
     if self.current_stroke then
+        self:cancelRawInkFlush()
         self.current_stroke = nil
         self.dirty_region = nil
+        self._dirty_use_fast = nil
         -- Repaint to remove the stroke from screen immediately
         self.view:paintTo(Screen.bb, 0, 0)
         self:paintTo(Screen.bb, 0, 0)
@@ -4613,6 +4682,9 @@ function Pencil:onCloseDocument()
     logger.info("Pencil: onCloseDocument called, strokes count =", #self.strokes)
 
     -- Cancel any pending refresh
+    self:cancelRawInkFlush()
+    self.dirty_region = nil
+    self._dirty_use_fast = nil
     self:cancelPendingRefresh()
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
@@ -4701,7 +4773,11 @@ end
 function Pencil:onPageUpdate(pageno)
     -- The page is redrawn in full, so the region the last strokes touched no
     -- longer needs its own refresh; don't let it widen the next page's.
+    self:cancelRawInkFlush()
+    self.dirty_region = nil
+    self._dirty_use_fast = nil
     self.pending_refresh_bbox = nil
+    self.pending_refresh_needs_ui = false
     -- Clear any in-progress stroke when page changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
@@ -4727,6 +4803,9 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    self:cancelRawInkFlush()
+    self.dirty_region = nil
+    self._dirty_use_fast = nil
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
